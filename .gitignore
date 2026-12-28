@@ -12,13 +12,23 @@ wheels/
 # Packed runtime weights and baseline GGUF cache
 weights/
 
-# Reference dumps (several GB)
-ref/dumps*/
-ref/stage1_refs/
-ref/calibration_gate_a/*.npz
+# Non-runtime docs, reference scripts, benchmarks, and tests
+docs/
+ref/
+bench/
+tests/
+
+# Verification and benchmark utilities
+src/exact_bf16.c
+src/exact_bf16.h
+src/safetensors.c
+src/safetensors.h
+tools/chat.py
+tools/pcie_kv_bench.cu
+tools/qw_run.c
+tools/vram_used_bytes.c
 
 # Saved engine binaries and variant build directories
 qwen-server
 server-rs/target/
-bench/bin/
 build-*/
