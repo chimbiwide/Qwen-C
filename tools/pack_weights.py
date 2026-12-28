@@ -90,7 +90,9 @@ class BlobWriter:
         self.f.close()
 
 
-def quantize_nvfp4_group16(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def quantize_nvfp4_group16(
+    w_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantizes [E, N, K] BF16 weights to NVFP4-E2M1 (group-16 FP8-E4M3 scales + per-expert fp32 scale).
 
     Byte layout of qdata [E, N, K // 2] uint8:
@@ -100,7 +102,9 @@ def quantize_nvfp4_group16(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Te
       w = fp4_e2m1_lut[nibble] * (fp8_e4m3_to_f32(scales[e, n, k // 16]) * tensor_scale[e])
     """
     if w_bf16.ndim != 3 or w_bf16.shape[2] % NVFP4_GROUP != 0:
-        raise ValueError(f"Expected 3D tensor with K % {NVFP4_GROUP} == 0, got {tuple(w_bf16.shape)}")
+        raise ValueError(
+            f"Expected 3D tensor with K % {NVFP4_GROUP} == 0, got {tuple(w_bf16.shape)}"
+        )
 
     E, N, K = w_bf16.shape
     n_groups = K // NVFP4_GROUP
@@ -117,7 +121,9 @@ def quantize_nvfp4_group16(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         if not torch.isfinite(w).all():
             raise RuntimeError(f"Non-finite weight in experts {e0}..{e1 - 1}")
         amax_e = w.abs().amax(dim=(1, 2))
-        tscale = torch.where(amax_e > 0.0, amax_e / (6.0 * 448.0), torch.ones_like(amax_e))
+        tscale = torch.where(
+            amax_e > 0.0, amax_e / (6.0 * 448.0), torch.ones_like(amax_e)
+        )
 
         wg = w.reshape(e1 - e0, N, n_groups, NVFP4_GROUP)
         g_amax = wg.abs().amax(dim=-1)
@@ -132,13 +138,27 @@ def quantize_nvfp4_group16(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 
         # Round-to-nearest-even onto E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
         mag = torch.zeros_like(abs_v, dtype=torch.uint8)
-        mag = torch.where(abs_v > 0.25, torch.tensor(1, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v >= 0.75, torch.tensor(2, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v > 1.25, torch.tensor(3, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v >= 1.75, torch.tensor(4, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v > 2.5, torch.tensor(5, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v >= 3.5, torch.tensor(6, dtype=torch.uint8, device="cuda:0"), mag)
-        mag = torch.where(abs_v > 5.0, torch.tensor(7, dtype=torch.uint8, device="cuda:0"), mag)
+        mag = torch.where(
+            abs_v > 0.25, torch.tensor(1, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v >= 0.75, torch.tensor(2, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v > 1.25, torch.tensor(3, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v >= 1.75, torch.tensor(4, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v > 2.5, torch.tensor(5, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v >= 3.5, torch.tensor(6, dtype=torch.uint8, device="cuda:0"), mag
+        )
+        mag = torch.where(
+            abs_v > 5.0, torch.tensor(7, dtype=torch.uint8, device="cuda:0"), mag
+        )
 
         # Canonicalize negative zero to +0 (code 0x0).
         nib = torch.where(mag == 0, mag, sign_bit | mag).reshape(e1 - e0, N, K)
@@ -218,14 +238,20 @@ def pack_all(src_dir: str, out_dir: str):
                 open_handles[shard_path] = h
             t_bf16 = open_handles[shard_path].get_tensor(ckpt_key)
             if list(t_bf16.shape) != [PLE_SHARD_ROWS, 128]:
-                raise RuntimeError(f"Unexpected shard_{shard_idx} shape {tuple(t_bf16.shape)}")
+                raise RuntimeError(
+                    f"Unexpected shard_{shard_idx} shape {tuple(t_bf16.shape)}"
+                )
             t_gpu = t_bf16.to(device="cuda:0")
             m = float(t_gpu.abs().max().item())
             if m > ple_max_abs:
                 ple_max_abs = m
             if not torch.isfinite(t_gpu).all() or m > 448.0:
-                raise RuntimeError(f"PLE shard_{shard_idx} out of FP8-E4M3 range (max_abs={m})")
-            t_fp8 = t_gpu.to(torch.float8_e4m3fn).view(torch.uint8).cpu().numpy().tobytes()
+                raise RuntimeError(
+                    f"PLE shard_{shard_idx} out of FP8-E4M3 range (max_abs={m})"
+                )
+            t_fp8 = (
+                t_gpu.to(torch.float8_e4m3fn).view(torch.uint8).cpu().numpy().tobytes()
+            )
             ple_w.write_stream_chunk(ple_entry, t_fp8)
             if (shard_idx + 1) % 32 == 0:
                 print(
@@ -239,7 +265,10 @@ def pack_all(src_dir: str, out_dir: str):
             _evict_file_cache(prev_path)
     manifest_tensors.append(ple_entry)
     ple_w.close()
-    print(f"PLE FP8 done: {ple_entry['nbytes'] / 2**30:.2f} GiB in {time.time() - t0:.1f}s", flush=True)
+    print(
+        f"PLE FP8 done: {ple_entry['nbytes'] / 2**30:.2f} GiB in {time.time() - t0:.1f}s",
+        flush=True,
+    )
 
     # 2. Pack embed_tokens, dense trunk (BF16 + PLE I64), and NVFP4 routed experts, streaming by shard file.
     t1 = time.time()
@@ -252,7 +281,7 @@ def pack_all(src_dir: str, out_dir: str):
         if ckpt_key == "lm_head.weight":
             name = "lm_head.weight"
         elif ckpt_key.startswith("model.language_model."):
-            name = ckpt_key[len("model.language_model."):]
+            name = ckpt_key[len("model.language_model.") :]
         else:
             raise RuntimeError(f"Unexpected checkpoint key: {ckpt_key}")
         by_shard.setdefault(shard_file, []).append((ckpt_key, name))
@@ -265,8 +294,12 @@ def pack_all(src_dir: str, out_dir: str):
                 t = sf.get_tensor(ckpt_key)
                 if name == "embed_tokens.weight":
                     raw, dt = tensor_to_bytes(t)
-                    manifest_tensors.append(embed_w.write_bytes(name, raw, dt, list(t.shape)))
-                elif name.endswith(".mlp.experts.gate_up_proj") or name.endswith(".mlp.experts.down_proj"):
+                    manifest_tensors.append(
+                        embed_w.write_bytes(name, raw, dt, list(t.shape))
+                    )
+                elif name.endswith(".mlp.experts.gate_up_proj") or name.endswith(
+                    ".mlp.experts.down_proj"
+                ):
                     qdata, scales, tscale = quantize_nvfp4_group16(t)
                     manifest_tensors.append(
                         experts_w.write_bytes(
@@ -295,14 +328,18 @@ def pack_all(src_dir: str, out_dir: str):
                     n_experts_packed += 1
                 else:
                     raw, dt = tensor_to_bytes(t)
-                    manifest_tensors.append(dense_w.write_bytes(name, raw, dt, list(t.shape)))
+                    manifest_tensors.append(
+                        dense_w.write_bytes(name, raw, dt, list(t.shape))
+                    )
         _evict_file_cache(shard_path)
 
     dense_w.close()
     experts_w.close()
     embed_w.close()
     if n_experts_packed != NUM_LAYERS * 2:
-        raise RuntimeError(f"Expected {NUM_LAYERS * 2} expert tensors, packed {n_experts_packed}")
+        raise RuntimeError(
+            f"Expected {NUM_LAYERS * 2} expert tensors, packed {n_experts_packed}"
+        )
 
     manifest_tensors.sort(key=lambda e: e["name"])
     manifest = {
@@ -332,7 +369,9 @@ def pack_all(src_dir: str, out_dir: str):
             "num_experts": text_cfg["num_experts"],
             "num_experts_per_tok": text_cfg["num_experts_per_tok"],
             "moe_intermediate_size": text_cfg["moe_intermediate_size"],
-            "shared_expert_intermediate_size": text_cfg["shared_expert_intermediate_size"],
+            "shared_expert_intermediate_size": text_cfg[
+                "shared_expert_intermediate_size"
+            ],
             "ple_layer_ids": text_cfg["ple_layer_ids"],
             "ple_embed_dim": text_cfg["ple_embed_dim"],
             "ple_conv_kernel_size": text_cfg["ple_conv_kernel_size"],
@@ -341,7 +380,9 @@ def pack_all(src_dir: str, out_dir: str):
             "eos_token_id": text_cfg["eos_token_id"],
             "rms_norm_eps": text_cfg["rms_norm_eps"],
             "rope_theta": text_cfg["rope_parameters"]["rope_theta"],
-            "partial_rotary_factor": text_cfg["rope_parameters"]["partial_rotary_factor"],
+            "partial_rotary_factor": text_cfg["rope_parameters"][
+                "partial_rotary_factor"
+            ],
             "max_position_embeddings": text_cfg["max_position_embeddings"],
         },
         "files": [
@@ -365,10 +406,14 @@ def pack_all(src_dir: str, out_dir: str):
     )
 
 
-def quantize_rowwise_int8(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
+def quantize_rowwise_int8(
+    w_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
     """Per-row symmetric INT8 quantization: w_f32 ~= q_i8 * scale[row], q_i8 in [-127, 127]."""
     if w_bf16.ndim != 2:
-        raise ValueError(f"Expected 2D tensor for rowwise int8, got {tuple(w_bf16.shape)}")
+        raise ValueError(
+            f"Expected 2D tensor for rowwise int8, got {tuple(w_bf16.shape)}"
+        )
     M, K = w_bf16.shape
     q_out = torch.empty((M, K), dtype=torch.int8, device="cpu")
     s_out = torch.empty((M,), dtype=torch.float32, device="cpu")
@@ -429,7 +474,9 @@ def pack_dense_int8_from_bf16(out_dir: str):
                     min_cos_name = t["name"]
                 n_quant += 1
                 new_tensors.append(
-                    dense_i8.write_bytes(t["name"], q.numpy().tobytes(), "i8", list(q.shape))
+                    dense_i8.write_bytes(
+                        t["name"], q.numpy().tobytes(), "i8", list(q.shape)
+                    )
                 )
                 new_tensors.append(
                     dense_i8.write_bytes(
@@ -498,21 +545,32 @@ def pack_mtp(src_dir: str, out_dir: str):
         with safe_open(shard_path, framework="pt", device="cpu") as sf:
             for ckpt_key in sorted(by_shard[shard_file]):
                 t = sf.get_tensor(ckpt_key)
-                if ckpt_key.endswith(".mlp.experts.gate_up_proj") or ckpt_key.endswith(".mlp.experts.down_proj"):
+                if ckpt_key.endswith(".mlp.experts.gate_up_proj") or ckpt_key.endswith(
+                    ".mlp.experts.down_proj"
+                ):
                     qdata, scales, tscale = quantize_nvfp4_group16(t)
                     tensors.append(
                         experts_w.write_bytes(
-                            ckpt_key + ".qdata", qdata.numpy().tobytes(), "nvfp4_u8", list(qdata.shape)
+                            ckpt_key + ".qdata",
+                            qdata.numpy().tobytes(),
+                            "nvfp4_u8",
+                            list(qdata.shape),
                         )
                     )
                     tensors.append(
                         experts_w.write_bytes(
-                            ckpt_key + ".scales", scales.numpy().tobytes(), "fp8_e4m3", list(scales.shape)
+                            ckpt_key + ".scales",
+                            scales.numpy().tobytes(),
+                            "fp8_e4m3",
+                            list(scales.shape),
                         )
                     )
                     tensors.append(
                         experts_w.write_bytes(
-                            ckpt_key + ".tensor_scale", tscale.numpy().tobytes(), "f32", list(tscale.shape)
+                            ckpt_key + ".tensor_scale",
+                            tscale.numpy().tobytes(),
+                            "f32",
+                            list(tscale.shape),
                         )
                     )
                     n_exp += 1
@@ -523,14 +581,23 @@ def pack_mtp(src_dir: str, out_dir: str):
                         min_cos_name = ckpt_key
                     n_i8 += 1
                     tensors.append(
-                        dense_w.write_bytes(ckpt_key, q.numpy().tobytes(), "i8", list(q.shape))
+                        dense_w.write_bytes(
+                            ckpt_key, q.numpy().tobytes(), "i8", list(q.shape)
+                        )
                     )
                     tensors.append(
-                        dense_w.write_bytes(ckpt_key + ".scale", s.numpy().tobytes(), "f32", list(s.shape))
+                        dense_w.write_bytes(
+                            ckpt_key + ".scale",
+                            s.numpy().tobytes(),
+                            "f32",
+                            list(s.shape),
+                        )
                     )
                 else:
                     raw, dt = tensor_to_bytes(t)
-                    tensors.append(dense_w.write_bytes(ckpt_key, raw, dt, list(t.shape)))
+                    tensors.append(
+                        dense_w.write_bytes(ckpt_key, raw, dt, list(t.shape))
+                    )
         _evict_file_cache(shard_path)
 
     dense_w.close()
@@ -544,7 +611,9 @@ def pack_mtp(src_dir: str, out_dir: str):
         "format_version": 1,
         "nvfp4_group_size": NVFP4_GROUP,
         "mtp_num_hidden_layers": int(text_cfg.get("mtp_num_hidden_layers", 1)),
-        "mtp_rope_theta": float(mtp_cfg.get("rope_theta", text_cfg["rope_parameters"]["rope_theta"])),
+        "mtp_rope_theta": float(
+            mtp_cfg.get("rope_theta", text_cfg["rope_parameters"]["rope_theta"])
+        ),
         "files": ["mtp_dense_int8.bin", "mtp_experts_nvfp4.bin"],
         "tensors": tensors,
     }
@@ -610,7 +679,10 @@ def pack_vision(src_dir: str, out_dir: str):
 
     # 1. Pre-block tensors (patch_embed, pos_embed)
     pe = raw_tensors["model.visual.patch_embed.proj.weight"]
-    write_t("model.visual.patch_embed.proj.weight", [int(pe.shape[0]), int(pe.numel() // pe.shape[0])])
+    write_t(
+        "model.visual.patch_embed.proj.weight",
+        [int(pe.shape[0]), int(pe.numel() // pe.shape[0])],
+    )
     write_t("model.visual.patch_embed.proj.bias")
     write_t("model.visual.pos_embed.weight")
 
@@ -644,13 +716,17 @@ def pack_vision(src_dir: str, out_dir: str):
             if b == 0:
                 block_rel_offsets[suf] = rel
             elif block_rel_offsets[suf] != rel:
-                raise RuntimeError(f"Block {b} layout mismatch on {suf}: {rel} vs {block_rel_offsets[suf]}")
+                raise RuntimeError(
+                    f"Block {b} layout mismatch on {suf}: {rel} vs {block_rel_offsets[suf]}"
+                )
         vis_w._pad()
         stride_b = vis_w.offset - b_start
         if b == 0:
             block_stride = stride_b
         elif stride_b != block_stride:
-            raise RuntimeError(f"Block {b} stride mismatch: {stride_b} vs {block_stride}")
+            raise RuntimeError(
+                f"Block {b} stride mismatch: {stride_b} vs {block_stride}"
+            )
 
     # 3. Post-block merger tensors
     merger_keys = [
@@ -671,7 +747,9 @@ def pack_vision(src_dir: str, out_dir: str):
 
     vis_w.close()
     if len(tensors) != len(vis_keys):
-        raise RuntimeError(f"Expected {len(vis_keys)} visual tensors, packed {len(tensors)}")
+        raise RuntimeError(
+            f"Expected {len(vis_keys)} visual tensors, packed {len(tensors)}"
+        )
 
     tensors.sort(key=lambda e: e["name"])
     manifest = {
@@ -732,8 +810,12 @@ def _pack_draft_lmhead_tensor(w_bf16: torch.Tensor, out_dir: str):
 
     qdata_out = torch.empty((N, K // 2), dtype=torch.uint8, device="cpu")
     scales_out = torch.empty((N, n_groups), dtype=torch.uint8, device="cpu")
-    fp4_pos = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda:0", dtype=torch.float32)
-    fp4_mid = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device="cuda:0", dtype=torch.float32)
+    fp4_pos = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda:0", dtype=torch.float32
+    )
+    fp4_mid = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device="cuda:0", dtype=torch.float32
+    )
 
     dot_acc = 0.0
     n_orig = 0.0
@@ -757,7 +839,9 @@ def _pack_draft_lmhead_tensor(w_bf16: torch.Tensor, out_dir: str):
         scales_out[r0:r1].copy_(sf_fp8.view(torch.uint8).cpu())
 
         # Compute exact cosine vs original BF16 lm_head.
-        w_deq = torch.where(sign != 0, -fp4_pos[idx.long()], fp4_pos[idx.long()]) * sf_f32.unsqueeze(-1)
+        w_deq = torch.where(
+            sign != 0, -fp4_pos[idx.long()], fp4_pos[idx.long()]
+        ) * sf_f32.unsqueeze(-1)
         w_deq_f = w_deq.reshape(r1 - r0, K).to(torch.float64)
         w_f64 = w.to(torch.float64)
         dot_acc += float((w_f64 * w_deq_f).sum().item())
@@ -767,9 +851,18 @@ def _pack_draft_lmhead_tensor(w_bf16: torch.Tensor, out_dir: str):
     cos = dot_acc / ((n_orig * n_deq) ** 0.5) if n_orig > 0.0 and n_deq > 0.0 else 1.0
     bw = BlobWriter(out_dir, "lm_head_draft_nvfp4.bin")
     tensors = [
-        bw.write_bytes("lm_head.weight.qdata", qdata_out.numpy().tobytes(), "nvfp4_u8", [N, K // 2]),
-        bw.write_bytes("lm_head.weight.scales", scales_out.numpy().tobytes(), "fp8_e4m3", [N, n_groups]),
-        bw.write_bytes("lm_head.weight.tensor_scale", tscale.numpy().tobytes(), "f32", [1]),
+        bw.write_bytes(
+            "lm_head.weight.qdata", qdata_out.numpy().tobytes(), "nvfp4_u8", [N, K // 2]
+        ),
+        bw.write_bytes(
+            "lm_head.weight.scales",
+            scales_out.numpy().tobytes(),
+            "fp8_e4m3",
+            [N, n_groups],
+        ),
+        bw.write_bytes(
+            "lm_head.weight.tensor_scale", tscale.numpy().tobytes(), "f32", [1]
+        ),
     ]
     bw.close()
     tensors.sort(key=lambda e: e["name"])
@@ -802,7 +895,11 @@ def pack_draft_lmhead_from_bf16(out_dir: str):
         if t["name"] == "lm_head.weight":
             lm_ent = t
             break
-    if lm_ent is None or lm_ent["file"] != "dense_bf16.bin" or lm_ent["dtype"] != "bf16":
+    if (
+        lm_ent is None
+        or lm_ent["file"] != "dense_bf16.bin"
+        or lm_ent["dtype"] != "bf16"
+    ):
         raise RuntimeError("lm_head.weight BF16 entry not found in manifest.json")
     N, K = int(lm_ent["shape"][0]), int(lm_ent["shape"][1])
 
@@ -811,7 +908,9 @@ def pack_draft_lmhead_from_bf16(out_dir: str):
         raw = bf.read(int(lm_ent["nbytes"]))
         if len(raw) != int(lm_ent["nbytes"]):
             raise EOFError("short read for lm_head.weight")
-    w_bf16 = torch.from_numpy(np.frombuffer(raw, dtype=np.uint16).copy().reshape(N, K)).view(torch.bfloat16)
+    w_bf16 = torch.from_numpy(
+        np.frombuffer(raw, dtype=np.uint16).copy().reshape(N, K)
+    ).view(torch.bfloat16)
     _pack_draft_lmhead_tensor(w_bf16, out_dir)
 
 
@@ -865,9 +964,10 @@ def _tensors_byte_identical(
     for (sf_src, sf_base), group_keys in sorted(by_pair.items()):
         p_src = os.path.join(src_dir, sf_src)
         p_base = os.path.join(base_dir, sf_base)
-        with safe_open(p_src, framework="pt", device="cpu") as hs, safe_open(
-            p_base, framework="pt", device="cpu"
-        ) as hb:
+        with (
+            safe_open(p_src, framework="pt", device="cpu") as hs,
+            safe_open(p_base, framework="pt", device="cpu") as hb,
+        ):
             for k in group_keys:
                 ts = hs.get_tensor(k)
                 tb = hb.get_tensor(k)
@@ -881,7 +981,9 @@ def _tensors_byte_identical(
 
 
 def _link_relative(target_path: str, link_path: str):
-    rel = os.path.relpath(os.path.abspath(target_path), os.path.dirname(os.path.abspath(link_path)))
+    rel = os.path.relpath(
+        os.path.abspath(target_path), os.path.dirname(os.path.abspath(link_path))
+    )
     if os.path.lexists(link_path):
         os.unlink(link_path)
     os.symlink(rel, link_path)
@@ -952,14 +1054,24 @@ def pack_runtime_int8(
         and os.path.isfile(os.path.join(reuse_dir, "ple_fp8.bin"))
     ):
         t_ple = time.time()
-        print("Verifying PLE n-gram shards (0..127) against base checkpoint...", flush=True)
+        print(
+            "Verifying PLE n-gram shards (0..127) against base checkpoint...",
+            flush=True,
+        )
         if _tensors_byte_identical(ple_keys, src_dir, weight_map, base_dir, base_map):
             ple_entry = next(
-                (dict(e) for e in reuse_manifest["tensors"] if e["file"] == "ple_fp8.bin"),
+                (
+                    dict(e)
+                    for e in reuse_manifest["tensors"]
+                    if e["file"] == "ple_fp8.bin"
+                ),
                 None,
             )
             if ple_entry is not None:
-                _link_relative(os.path.join(reuse_dir, "ple_fp8.bin"), os.path.join(out_dir, "ple_fp8.bin"))
+                _link_relative(
+                    os.path.join(reuse_dir, "ple_fp8.bin"),
+                    os.path.join(out_dir, "ple_fp8.bin"),
+                )
                 manifest_tensors.append(ple_entry)
                 ple_max_abs = float(reuse_manifest.get("ple_max_abs", 0.0))
                 ple_reused = True
@@ -990,14 +1102,24 @@ def pack_runtime_int8(
                     open_handles[shard_path] = h
                 t_bf16 = open_handles[shard_path].get_tensor(ckpt_key)
                 if list(t_bf16.shape) != [PLE_SHARD_ROWS, 128]:
-                    raise RuntimeError(f"Unexpected shard_{shard_idx} shape {tuple(t_bf16.shape)}")
+                    raise RuntimeError(
+                        f"Unexpected shard_{shard_idx} shape {tuple(t_bf16.shape)}"
+                    )
                 t_gpu = t_bf16.to(device="cuda:0")
                 m = float(t_gpu.abs().max().item())
                 if m > ple_max_abs:
                     ple_max_abs = m
                 if not torch.isfinite(t_gpu).all() or m > 448.0:
-                    raise RuntimeError(f"PLE shard_{shard_idx} out of FP8-E4M3 range (max_abs={m})")
-                t_fp8 = t_gpu.to(torch.float8_e4m3fn).view(torch.uint8).cpu().numpy().tobytes()
+                    raise RuntimeError(
+                        f"PLE shard_{shard_idx} out of FP8-E4M3 range (max_abs={m})"
+                    )
+                t_fp8 = (
+                    t_gpu.to(torch.float8_e4m3fn)
+                    .view(torch.uint8)
+                    .cpu()
+                    .numpy()
+                    .tobytes()
+                )
                 ple_w.write_stream_chunk(ple_entry, t_fp8)
                 if (shard_idx + 1) % 32 == 0:
                     print(
@@ -1011,7 +1133,10 @@ def pack_runtime_int8(
                 _evict_file_cache(prev_path)
         manifest_tensors.append(ple_entry)
         ple_w.close()
-        print(f"PLE FP8 done: {ple_entry['nbytes'] / 2**30:.2f} GiB in {time.time() - t0:.1f}s", flush=True)
+        print(
+            f"PLE FP8 done: {ple_entry['nbytes'] / 2**30:.2f} GiB in {time.time() - t0:.1f}s",
+            flush=True,
+        )
 
     # 2. Pack embed_tokens.bin, dense_int8.bin, experts_nvfp4.bin, and lm_head_draft_nvfp4.bin.
     t1 = time.time()
@@ -1024,7 +1149,7 @@ def pack_runtime_int8(
         if ckpt_key == "lm_head.weight":
             name = "lm_head.weight"
         elif ckpt_key.startswith("model.language_model."):
-            name = ckpt_key[len("model.language_model."):]
+            name = ckpt_key[len("model.language_model.") :]
         else:
             raise RuntimeError(f"Unexpected checkpoint key: {ckpt_key}")
         by_shard.setdefault(shard_file, []).append((ckpt_key, name))
@@ -1042,18 +1167,32 @@ def pack_runtime_int8(
         and reuse_manifest is not None
         and os.path.isfile(os.path.join(reuse_dir, "embed_tokens.bin"))
         and _tensors_byte_identical(
-            ["model.language_model.embed_tokens.weight"], src_dir, weight_map, base_dir, base_map
+            ["model.language_model.embed_tokens.weight"],
+            src_dir,
+            weight_map,
+            base_dir,
+            base_map,
         )
     ):
         emb_ent = next(
-            (dict(e) for e in reuse_manifest["tensors"] if e["name"] == "embed_tokens.weight"),
+            (
+                dict(e)
+                for e in reuse_manifest["tensors"]
+                if e["name"] == "embed_tokens.weight"
+            ),
             None,
         )
         if emb_ent is not None:
-            _link_relative(os.path.join(reuse_dir, "embed_tokens.bin"), os.path.join(out_dir, "embed_tokens.bin"))
+            _link_relative(
+                os.path.join(reuse_dir, "embed_tokens.bin"),
+                os.path.join(out_dir, "embed_tokens.bin"),
+            )
             manifest_tensors.append(emb_ent)
             embed_reused = True
-            print("embed_tokens.weight byte-identical -> linked embed_tokens.bin", flush=True)
+            print(
+                "embed_tokens.weight byte-identical -> linked embed_tokens.bin",
+                flush=True,
+            )
 
     if not embed_reused:
         embed_w = BlobWriter(out_dir, "embed_tokens.bin")
@@ -1067,10 +1206,20 @@ def pack_runtime_int8(
 
     for shard_file in sorted(by_shard.keys()):
         shard_path = os.path.join(src_dir, shard_file)
-        base_sf_path = os.path.join(base_dir, base_map[by_shard[shard_file][0][0]]) if (base_dir and base_map) else None
+        base_sf_path = (
+            os.path.join(base_dir, base_map[by_shard[shard_file][0][0]])
+            if (base_dir and base_map)
+            else None
+        )
         base_sf = None
-        if base_dir and base_map and all(base_map.get(k) == shard_file for k, _ in by_shard[shard_file]):
-            base_sf = safe_open(os.path.join(base_dir, shard_file), framework="pt", device="cpu")
+        if (
+            base_dir
+            and base_map
+            and all(base_map.get(k) == shard_file for k, _ in by_shard[shard_file])
+        ):
+            base_sf = safe_open(
+                os.path.join(base_dir, shard_file), framework="pt", device="cpu"
+            )
             base_sf.__enter__()
         try:
             with safe_open(shard_path, framework="pt", device="cpu") as sf:
@@ -1085,22 +1234,35 @@ def pack_runtime_int8(
                     if name == "embed_tokens.weight":
                         if not embed_reused:
                             raw, dt = tensor_to_bytes(t)
-                            manifest_tensors.append(embed_w.write_bytes(name, raw, dt, list(t.shape)))
-                    elif name.endswith(".mlp.experts.gate_up_proj") or name.endswith(".mlp.experts.down_proj"):
+                            manifest_tensors.append(
+                                embed_w.write_bytes(name, raw, dt, list(t.shape))
+                            )
+                    elif name.endswith(".mlp.experts.gate_up_proj") or name.endswith(
+                        ".mlp.experts.down_proj"
+                    ):
                         qdata, scales, tscale = quantize_nvfp4_group16(t)
                         manifest_tensors.append(
                             experts_w.write_bytes(
-                                name + ".qdata", qdata.numpy().tobytes(), "nvfp4_u8", list(qdata.shape)
+                                name + ".qdata",
+                                qdata.numpy().tobytes(),
+                                "nvfp4_u8",
+                                list(qdata.shape),
                             )
                         )
                         manifest_tensors.append(
                             experts_w.write_bytes(
-                                name + ".scales", scales.numpy().tobytes(), "fp8_e4m3", list(scales.shape)
+                                name + ".scales",
+                                scales.numpy().tobytes(),
+                                "fp8_e4m3",
+                                list(scales.shape),
                             )
                         )
                         manifest_tensors.append(
                             experts_w.write_bytes(
-                                name + ".tensor_scale", tscale.numpy().tobytes(), "f32", list(tscale.shape)
+                                name + ".tensor_scale",
+                                tscale.numpy().tobytes(),
+                                "f32",
+                                list(tscale.shape),
                             )
                         )
                         n_experts_packed += 1
@@ -1111,24 +1273,44 @@ def pack_runtime_int8(
                             min_cos_name = name
                         n_i8 += 1
                         manifest_tensors.append(
-                            dense_i8.write_bytes(name, q.numpy().tobytes(), "i8", list(q.shape))
+                            dense_i8.write_bytes(
+                                name, q.numpy().tobytes(), "i8", list(q.shape)
+                            )
                         )
                         manifest_tensors.append(
-                            dense_i8.write_bytes(name + ".scale", s.numpy().tobytes(), "f32", list(s.shape))
+                            dense_i8.write_bytes(
+                                name + ".scale",
+                                s.numpy().tobytes(),
+                                "f32",
+                                list(s.shape),
+                            )
                         )
                         if name == "lm_head.weight":
                             can_reuse_lm = (
                                 reuse_dir
                                 and base_dir
                                 and base_map is not None
-                                and os.path.isfile(os.path.join(reuse_dir, "lm_head_draft_nvfp4.bin"))
-                                and os.path.isfile(os.path.join(reuse_dir, "manifest_draft_lmhead.json"))
+                                and os.path.isfile(
+                                    os.path.join(reuse_dir, "lm_head_draft_nvfp4.bin")
+                                )
+                                and os.path.isfile(
+                                    os.path.join(
+                                        reuse_dir, "manifest_draft_lmhead.json"
+                                    )
+                                )
                                 and (
-                                    (base_sf is not None and torch.equal(t, base_sf.get_tensor(ckpt_key)))
+                                    (
+                                        base_sf is not None
+                                        and torch.equal(t, base_sf.get_tensor(ckpt_key))
+                                    )
                                     or (
                                         base_sf is None
                                         and _tensors_byte_identical(
-                                            ["lm_head.weight"], src_dir, weight_map, base_dir, base_map
+                                            ["lm_head.weight"],
+                                            src_dir,
+                                            weight_map,
+                                            base_dir,
+                                            base_map,
                                         )
                                     )
                                 )
@@ -1139,16 +1321,23 @@ def pack_runtime_int8(
                                     os.path.join(out_dir, "lm_head_draft_nvfp4.bin"),
                                 )
                                 shutil.copy2(
-                                    os.path.join(reuse_dir, "manifest_draft_lmhead.json"),
+                                    os.path.join(
+                                        reuse_dir, "manifest_draft_lmhead.json"
+                                    ),
                                     os.path.join(out_dir, "manifest_draft_lmhead.json"),
                                 )
-                                print("lm_head.weight byte-identical -> linked lm_head_draft_nvfp4.bin", flush=True)
+                                print(
+                                    "lm_head.weight byte-identical -> linked lm_head_draft_nvfp4.bin",
+                                    flush=True,
+                                )
                             else:
                                 _pack_draft_lmhead_tensor(t, out_dir)
                             draft_lmhead_done = True
                     else:
                         raw, dt = tensor_to_bytes(t)
-                        manifest_tensors.append(dense_i8.write_bytes(name, raw, dt, list(t.shape)))
+                        manifest_tensors.append(
+                            dense_i8.write_bytes(name, raw, dt, list(t.shape))
+                        )
         finally:
             if base_sf is not None:
                 base_sf.__exit__(None, None, None)
@@ -1161,7 +1350,9 @@ def pack_runtime_int8(
     if embed_w is not None:
         embed_w.close()
     if n_experts_packed != NUM_LAYERS * 2:
-        raise RuntimeError(f"Expected {NUM_LAYERS * 2} expert tensors, packed {n_experts_packed}")
+        raise RuntimeError(
+            f"Expected {NUM_LAYERS * 2} expert tensors, packed {n_experts_packed}"
+        )
     if not draft_lmhead_done:
         raise RuntimeError("lm_head.weight not found while packing runtime int8")
 
@@ -1194,7 +1385,9 @@ def pack_runtime_int8(
             "num_experts": text_cfg["num_experts"],
             "num_experts_per_tok": text_cfg["num_experts_per_tok"],
             "moe_intermediate_size": text_cfg["moe_intermediate_size"],
-            "shared_expert_intermediate_size": text_cfg["shared_expert_intermediate_size"],
+            "shared_expert_intermediate_size": text_cfg[
+                "shared_expert_intermediate_size"
+            ],
             "ple_layer_ids": text_cfg["ple_layer_ids"],
             "ple_embed_dim": text_cfg["ple_embed_dim"],
             "ple_conv_kernel_size": text_cfg["ple_conv_kernel_size"],
@@ -1203,7 +1396,9 @@ def pack_runtime_int8(
             "eos_token_id": text_cfg["eos_token_id"],
             "rms_norm_eps": text_cfg["rms_norm_eps"],
             "rope_theta": text_cfg["rope_parameters"]["rope_theta"],
-            "partial_rotary_factor": text_cfg["rope_parameters"]["partial_rotary_factor"],
+            "partial_rotary_factor": text_cfg["rope_parameters"][
+                "partial_rotary_factor"
+            ],
             "max_position_embeddings": text_cfg["max_position_embeddings"],
         },
         "files": [
@@ -1219,7 +1414,11 @@ def pack_runtime_int8(
         json.dump(manifest, f, indent=1)
         f.write("\n")
 
-    diff_note = f", trunk diff vs base: {n_changed} changed / {n_same} identical" if base_dir else ""
+    diff_note = (
+        f", trunk diff vs base: {n_changed} changed / {n_same} identical"
+        if base_dir
+        else ""
+    )
     print(
         f"Trunk+experts INT8 packed in {time.time() - t1:.1f}s "
         f"(dense_int8 {dense_i8.offset / 2**30:.3f} GiB, {n_i8} 2D mats, min_cos={min_cos:.7f} at {min_cos_name}, "
@@ -1238,10 +1437,22 @@ def pack_runtime_int8(
         and os.path.isfile(os.path.join(reuse_dir, "manifest_mtp.json"))
         and _tensors_byte_identical(mtp_keys, src_dir, weight_map, base_dir, base_map)
     ):
-        _link_relative(os.path.join(reuse_dir, "mtp_dense_int8.bin"), os.path.join(out_dir, "mtp_dense_int8.bin"))
-        _link_relative(os.path.join(reuse_dir, "mtp_experts_nvfp4.bin"), os.path.join(out_dir, "mtp_experts_nvfp4.bin"))
-        shutil.copy2(os.path.join(reuse_dir, "manifest_mtp.json"), os.path.join(out_dir, "manifest_mtp.json"))
-        print(f"MTP ({len(mtp_keys)} tensors) byte-identical -> linked mtp_*.bin", flush=True)
+        _link_relative(
+            os.path.join(reuse_dir, "mtp_dense_int8.bin"),
+            os.path.join(out_dir, "mtp_dense_int8.bin"),
+        )
+        _link_relative(
+            os.path.join(reuse_dir, "mtp_experts_nvfp4.bin"),
+            os.path.join(out_dir, "mtp_experts_nvfp4.bin"),
+        )
+        shutil.copy2(
+            os.path.join(reuse_dir, "manifest_mtp.json"),
+            os.path.join(out_dir, "manifest_mtp.json"),
+        )
+        print(
+            f"MTP ({len(mtp_keys)} tensors) byte-identical -> linked mtp_*.bin",
+            flush=True,
+        )
     else:
         pack_mtp(src_dir, out_dir)
 
@@ -1255,9 +1466,18 @@ def pack_runtime_int8(
         and os.path.isfile(os.path.join(reuse_dir, "manifest_vision.json"))
         and _tensors_byte_identical(vis_keys, src_dir, weight_map, base_dir, base_map)
     ):
-        _link_relative(os.path.join(reuse_dir, "vision_bf16.bin"), os.path.join(out_dir, "vision_bf16.bin"))
-        shutil.copy2(os.path.join(reuse_dir, "manifest_vision.json"), os.path.join(out_dir, "manifest_vision.json"))
-        print(f"Vision ({len(vis_keys)} tensors) byte-identical -> linked vision_bf16.bin", flush=True)
+        _link_relative(
+            os.path.join(reuse_dir, "vision_bf16.bin"),
+            os.path.join(out_dir, "vision_bf16.bin"),
+        )
+        shutil.copy2(
+            os.path.join(reuse_dir, "manifest_vision.json"),
+            os.path.join(out_dir, "manifest_vision.json"),
+        )
+        print(
+            f"Vision ({len(vis_keys)} tensors) byte-identical -> linked vision_bf16.bin",
+            flush=True,
+        )
     else:
         pack_vision(src_dir, out_dir)
 
@@ -1267,7 +1487,10 @@ def pack_runtime_int8(
         if os.path.isfile(src_tok):
             shutil.copy2(src_tok, os.path.join(out_dir, tok_file))
 
-    print(f"Runtime INT8 pack complete in {time.time() - t_start:.1f}s -> {out_dir}", flush=True)
+    print(
+        f"Runtime INT8 pack complete in {time.time() - t_start:.1f}s -> {out_dir}",
+        flush=True,
+    )
 
 
 def main():
@@ -1311,7 +1534,9 @@ def main():
     )
     args = parser.parse_args()
     if args.pack_runtime_int8:
-        pack_runtime_int8(args.src, args.out, reuse_from=args.reuse_from, base_src=args.base_src)
+        pack_runtime_int8(
+            args.src, args.out, reuse_from=args.reuse_from, base_src=args.base_src
+        )
     elif args.pack_draft_lmhead:
         pack_draft_lmhead_from_bf16(args.out)
     elif args.pack_vision:
