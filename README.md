@@ -2,6 +2,10 @@
 
 A custom C11 + CUDA (`sm_86`) inference engine and Rust HTTP server for **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`), targeting a single 24 GiB GPU (RTX 3090) and 60 GiB host RAM with up to a **1,048,576-token (1M)** context window.
 
+*WITH THE HELP OF GEMINI 4 NEON*
+
+It has proven to be very helpful for my development workflow to have a decently smart model at incredible speed!
+
 ## Features
 
 - **Custom C11 + CUDA Engine (`libqwen.a`)**: Zero cuBLAS/PyTorch runtime dependencies; CUDA runtime only.
