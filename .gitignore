@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Packed runtime weights and baseline GGUF cache
+weights/
+
+# Reference dumps (several GB)
+ref/dumps*/
+ref/stage1_refs/
+ref/calibration_gate_a/*.npz
+
+# Saved engine binaries and variant build directories
+qwen-server
+server-rs/target/
+bench/bin/
+build-*/
