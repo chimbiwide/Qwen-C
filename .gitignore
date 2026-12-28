@@ -10,7 +10,7 @@ wheels/
 .venv
 
 # Packed runtime weights and baseline GGUF cache
-weights/
+/weights/
 
 # Non-runtime docs, reference scripts, benchmarks, and tests
 docs/
