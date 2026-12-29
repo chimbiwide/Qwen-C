@@ -260,6 +260,34 @@ cudaError_t qw_qsa_attn_step_i8_batch_fast(
     cudaStream_t stream
 );
 
+/*
+ * CUDA-Graph-capturable tiered Split-KV attention with cross-session cold-block VRAM staging (1 <= B <= 8):
+ *   1. Deduplicates cold blocks (vram_slot[pb] < 0) across all B tokens via cold_seen/cold_map/cold_list/cold_cnt.
+ *   2. Burst-copies unique cold blocks from host_kv_dev -> cold_stage in VRAM via coalesced 128B uint4 loads.
+ *   3. Runs 0-ULP identical Split-KV attention reading hot blocks from vram_kv and staged cold blocks from cold_stage.
+ *   4. Performs sparse O(*cold_cnt) reset of cold_map, cold_seen, and *cold_cnt for the next QSA layer.
+ * Delegates directly to qw_qsa_attn_step_i8_batch_fast when any cold staging pointer or host_kv_dev is NULL.
+ */
+cudaError_t qw_qsa_attn_step_i8_batch_tiered(
+    const uint16_t *q,
+    const uint16_t *gate,
+    const qw_kv_block_i8 *vram_kv,
+    const qw_kv_block_i8 *host_kv_dev,
+    const int32_t *vram_slot,
+    const int32_t *topk_indices,
+    uint32_t *cold_seen,
+    int32_t *cold_map,
+    int32_t *cold_list,
+    uint32_t *cold_cnt,
+    qw_kv_block_i8 *cold_stage,
+    float *m_part,
+    float *l_part,
+    float *o_part,
+    uint16_t *attn_gated_out,
+    int B,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif
