@@ -5,6 +5,7 @@
 #include <string.h>
 
 static int kv_is_pinned_blk(int32_t pb, const int32_t *pinned_blks, int n_pinned) {
+    if (!pinned_blks || n_pinned <= 0) return 0;
     for (int i = 0; i < n_pinned; i++) {
         if (pinned_blks[i] == pb) return 1;
     }
@@ -199,8 +200,12 @@ static int kv_paged_alloc_phys(
             }
         }
     } else if (kv->has_host_tier) {
-        /* Pass 1: prefer evicting an unpinned idle radix-only block (phys_active_refcnt == 0) to cold host tier! */
-        for (int pass = 0; pass < 2 && slot < 0; pass++) {
+        /*
+         * Pass 0: evict an unpinned idle radix-only block (phys_active_refcnt == 0).
+         * Pass 1: evict an unpinned single-owner block (phys_refcnt <= 1), protecting shared multi-session prefixes.
+         * Pass 2: fallback evict any unpinned block.
+         */
+        for (int pass = 0; pass < 3 && slot < 0; pass++) {
             for (int i = 0; i < hot; i++) {
                 int cand = (kv->next_evict_slot + i) % hot;
                 int32_t owner = kv->hot_owner[cand];
@@ -215,6 +220,7 @@ static int kv_paged_alloc_phys(
                 }
                 if (kv_is_pinned_blk(owner, pinned_blks, n_pinned)) continue;
                 if (pass == 0 && owner < max_b && kv->phys_active_refcnt[owner] > 0u) continue;
+                if (pass == 1 && owner < max_b && kv->phys_refcnt[owner] > 1u) continue;
                 slot = cand;
                 kv->next_evict_slot = (cand + 1) % hot;
                 evict_pb = owner;
