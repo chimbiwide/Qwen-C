@@ -668,5 +668,12 @@ mod tests {
         );
         assert_eq!(parse(&["--log-file", "none"], None).unwrap().log_file, None);
         assert!(parse(&["--log-file"], None).is_err());
+
+        // --no-turn-log also leaves file logging enabled, and CLI_HELP documents both flags.
+        let ntl = parse(&["--no-turn-log"], None).unwrap();
+        assert!(!ntl.log_turns);
+        assert_eq!(ntl.log_file.as_deref(), Some("logs/qwen-server.log"));
+        assert!(CLI_HELP.contains("--log-file logs/qwen-server.log"));
+        assert!(CLI_HELP.contains("--log-file PATH|--no-log-file"));
     }
 }

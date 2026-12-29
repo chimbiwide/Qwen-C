@@ -794,4 +794,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_file_logger_concurrent_burst_and_kv_sanitization() {
+        let dir = unique_temp_dir("concurrent_burst");
+        let log_path = dir.join("burst.log");
+        let logger = std::sync::Arc::new(FileLogger::open(Some(&log_path.to_string_lossy())));
+        assert!(logger.is_enabled());
+
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let lg = logger.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50u64 {
+                    let mut ev = sample_turn(CumulativeTokens::default());
+                    ev.turn = tid * 100 + i + 1;
+                    ev.model = "my model\nwith\tspaces";
+                    ev.req_id = "req id\r1";
+                    ev.api = ["chat", "messages", "responses", "completions"][(i % 4) as usize];
+                    ev.err = (i % 10 == 0).then_some("line1\nline2 \"quoted\"");
+                    lg.log_turn(&ev);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        logger.shutdown();
+
+        let content = std::fs::read_to_string(&log_path).expect("burst log should exist");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 200, "all 200 concurrent lines must flush");
+        for line in &lines {
+            assert!(line.starts_with("ts="));
+            assert!(line.contains(" event=turn "));
+            assert!(line.contains(" req_id=req_id_1 "));
+            assert!(line.contains(" model=my_model_with_spaces "));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
