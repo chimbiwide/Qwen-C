@@ -100,19 +100,20 @@ __global__ void bd_idx_score_hist11_kernel(
     const uint16_t * __restrict__ iq_batch,
     const int8_t * __restrict__ pooled_k_q,
     const float * __restrict__ pooled_k_s,
-    const qw_batch_step_desc * __restrict__ d_desc,
+    const int * __restrict__ d_pos,
+    const int32_t *const * __restrict__ d_blk_tables,
     int max_blocks,
     float * __restrict__ scores_batch,
     uint32_t * __restrict__ idx_hist_batch,
     uint32_t * __restrict__ idx_meta
 ) {
     int tid = threadIdx.x; /* 0..255 */
-    if (blockIdx.x == 0 && blockIdx.y == 0 && tid < 8) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && tid < 16) {
         idx_meta[tid] = 0u;
     }
 
     int b_seq = blockIdx.y;
-    int pos = d_desc->pos[b_seq];
+    int pos = d_pos[b_seq];
     int num_comp = (pos + 1) >> 2;
     if (num_comp <= QW_QSA_BUDGET_BLOCKS) return;
 
@@ -159,7 +160,7 @@ __global__ void bd_idx_score_hist11_kernel(
     int4 rq3 = *(const int4 *)(&s_iq_q[3][w_off]);
     float qs0 = s_iq_s[0], qs1 = s_iq_s[1], qs2 = s_iq_s[2], qs3 = s_iq_s[3];
 
-    const int32_t *bt = d_desc->blk_table[b_seq];
+    const int32_t *bt = d_blk_tables[b_seq];
     uint16_t *scores_u16 = (uint16_t *)(scores_batch + (size_t)b_seq * (size_t)max_blocks);
     uint32_t *s_hist = s_hist_u32[warp & 1];
     int wstride = gridDim.x * 128;
@@ -261,11 +262,11 @@ __global__ void bd_idx_score_hist11_kernel(
 }
 
 /* Wave 2 Stage 2: Per-sequence vectorized uint4 L2 scan over uint16_t scores with warp-skip compaction. */
-template <int B>
 __global__ void bd_idx_compact_kernel(
     const float * __restrict__ scores_batch,
-    const qw_batch_step_desc * __restrict__ d_desc,
+    const int * __restrict__ d_pos,
     int max_blocks,
+    uint32_t eq_cap_b,
     const uint32_t * __restrict__ idx_hist_batch,
     uint32_t * __restrict__ idx_meta,
     int32_t * __restrict__ idx_eq_blk,
@@ -273,7 +274,7 @@ __global__ void bd_idx_compact_kernel(
     int32_t * __restrict__ topk_out_batch
 ) {
     int b_seq = blockIdx.y;
-    int num_complete = (d_desc->pos[b_seq] + 1) >> 2;
+    int num_complete = (d_pos[b_seq] + 1) >> 2;
     if (num_complete <= QW_QSA_BUDGET_BLOCKS) return;
 
     __shared__ uint32_t s_wsum[8];
@@ -283,7 +284,6 @@ __global__ void bd_idx_compact_kernel(
     uint32_t win_bin = bd_find_win_bin_2048(idx_hist_batch + (size_t)b_seq * 2048u, tid, s_wsum, &s_win);
     uint32_t win_u16_lo = win_bin << 4;
 
-    const uint32_t eq_cap_b = (uint32_t)(BD_QIDX_EQ_CAP / B);
     const uint16_t *scores_u16 = (const uint16_t *)(scores_batch + (size_t)b_seq * (size_t)max_blocks);
     int32_t *strict_dst = topk_out_batch + (size_t)b_seq * (size_t)QW_QSA_TOPK_LEN;
     int32_t *eq_blk = idx_eq_blk + (size_t)b_seq * (size_t)eq_cap_b;
@@ -331,7 +331,7 @@ __global__ void bd_idx_compact_kernel(
                 if (emask != 0u) {
                     int leader = __ffs(emask) - 1;
                     uint32_t base_slot = 0u;
-                    if (lane == leader) base_slot = atomicAdd(&idx_meta[4 + b_seq], (uint32_t)__popc(emask));
+                    if (lane == leader) base_slot = atomicAdd(&idx_meta[8 + b_seq], (uint32_t)__popc(emask));
                     base_slot = __shfl_sync(0xFFFFFFFFu, base_slot, leader);
                     if (is_eq) {
                         uint32_t slot = base_slot + (uint32_t)__popc(emask & ((1u << lane) - 1u));
@@ -367,7 +367,7 @@ __global__ void bd_idx_compact_kernel(
             if (emask != 0u) {
                 int leader = __ffs(emask) - 1;
                 uint32_t base_slot = 0u;
-                if (lane == leader) base_slot = atomicAdd(&idx_meta[4 + b_seq], (uint32_t)__popc(emask));
+                if (lane == leader) base_slot = atomicAdd(&idx_meta[8 + b_seq], (uint32_t)__popc(emask));
                 base_slot = __shfl_sync(0xFFFFFFFFu, base_slot, leader);
                 if (is_eq) {
                     uint32_t slot = base_slot + (uint32_t)__popc(emask & ((1u << lane) - 1u));
@@ -402,7 +402,7 @@ __global__ void bd_idx_compact_kernel(
             if (emask != 0u) {
                 int leader = __ffs(emask) - 1;
                 uint32_t base_slot = 0u;
-                if (lane == leader) base_slot = atomicAdd(&idx_meta[4 + b_seq], (uint32_t)__popc(emask));
+                if (lane == leader) base_slot = atomicAdd(&idx_meta[8 + b_seq], (uint32_t)__popc(emask));
                 base_slot = __shfl_sync(0xFFFFFFFFu, base_slot, leader);
                 if (is_eq) {
                     uint32_t slot = base_slot + (uint32_t)__popc(emask & ((1u << lane) - 1u));
@@ -420,14 +420,15 @@ __global__ void bd_idx_compact_kernel(
  * Wave 2 Stage 3: 1-pass 16-bin u16 refine + exact FP32 __dp4a tie-recompute (0 topk mismatch!),
  * deterministic lowest-LOGICAL-lb tie-break, ascending logical bitonic sort, then logical->physical translation.
  */
-template <int B>
 __global__ void bd_idx_finalize_kernel(
     const uint16_t * __restrict__ iq_batch,
     const int8_t * __restrict__ pooled_k_q,
     const float * __restrict__ pooled_k_s,
     const float * __restrict__ scores_batch,
-    const qw_batch_step_desc * __restrict__ d_desc,
+    const int * __restrict__ d_pos,
+    const int32_t *const * __restrict__ d_blk_tables,
     int max_blocks,
+    uint32_t eq_cap_b,
     uint32_t * __restrict__ idx_hist_batch,
     const uint32_t * __restrict__ idx_meta,
     const int32_t * __restrict__ idx_eq_blk,
@@ -435,9 +436,9 @@ __global__ void bd_idx_finalize_kernel(
     int32_t * __restrict__ topk_out_batch
 ) {
     int b_seq = blockIdx.x;
-    int pos = d_desc->pos[b_seq];
+    int pos = d_pos[b_seq];
     int num_complete = (pos + 1) >> 2;
-    const int32_t *bt = d_desc->blk_table[b_seq];
+    const int32_t *bt = d_blk_tables[b_seq];
     int tid = threadIdx.x; /* 0..255 */
     int32_t *topk_out = topk_out_batch + (size_t)b_seq * (size_t)QW_QSA_TOPK_LEN;
 
@@ -481,7 +482,6 @@ __global__ void bd_idx_finalize_kernel(
     uint32_t win_bin = bd_find_win_bin_2048(hist_b, tid, s_wsum, &s_win);
     for (int i = tid; i < 2048; i += 256) hist_b[i] = 0u;
 
-    const uint32_t eq_cap_b = (uint32_t)(BD_QIDX_EQ_CAP / B);
     const uint16_t *scores_u16 = (const uint16_t *)(scores_batch + (size_t)b_seq * (size_t)max_blocks);
     const int32_t *eq_blk = idx_eq_blk + (size_t)b_seq * (size_t)eq_cap_b;
     const uint32_t *eq_key = idx_eq_key + (size_t)b_seq * (size_t)eq_cap_b;
@@ -489,7 +489,7 @@ __global__ void bd_idx_finalize_kernel(
     uint32_t strict_cnt = idx_meta[b_seq];
     if (strict_cnt > (uint32_t)QW_QSA_BUDGET_BLOCKS) strict_cnt = (uint32_t)QW_QSA_BUDGET_BLOCKS;
     uint32_t rem_cnt = (uint32_t)QW_QSA_BUDGET_BLOCKS - strict_cnt;
-    uint32_t eq_cnt = idx_meta[4 + b_seq];
+    uint32_t eq_cnt = idx_meta[8 + b_seq];
 
     for (uint32_t i = (uint32_t)tid; i < strict_cnt; i += 256u) {
         s_blocks[i] = topk_out[i];
@@ -737,6 +737,42 @@ __global__ void bd_idx_finalize_kernel(
     }
 }
 
+static cudaError_t bd_idx_launch_common(
+    const uint16_t *iq_batch, const int8_t *pooled_k_q, const float *pooled_k_s,
+    const int *d_pos, const int32_t *const *d_blk_tables, int max_blocks,
+    float *scores_buf, uint32_t *idx_hist_batch, uint32_t *idx_meta,
+    int32_t *idx_eq_blk, uint32_t *idx_eq_key,
+    int32_t *topk_indices_out, int B, cudaStream_t stream
+) {
+    if (B <= 0 || B > QW_BATCH_SPEC_MAX_M || !d_pos || !d_blk_tables || max_blocks <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    cudaError_t err;
+    int score_gx = (328 + B - 1) / B;
+    dim3 sgrid(score_gx, B);
+    bd_idx_score_hist11_kernel<<<sgrid, 256, 0, stream>>>(
+        iq_batch, pooled_k_q, pooled_k_s, d_pos, d_blk_tables, max_blocks,
+        scores_buf, idx_hist_batch, idx_meta);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    int comp_gx = (164 + B - 1) / B;
+    if (comp_gx < 41) comp_gx = 41;
+    if (B <= QW_BATCH_MAX && comp_gx < 82) comp_gx = 82;
+    uint32_t eq_cap_b = (uint32_t)(BD_QIDX_EQ_CAP / B);
+    dim3 cgrid(comp_gx, B);
+    bd_idx_compact_kernel<<<cgrid, 256, 0, stream>>>(
+        scores_buf, d_pos, max_blocks, eq_cap_b, idx_hist_batch, idx_meta,
+        idx_eq_blk, idx_eq_key, topk_indices_out);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    bd_idx_finalize_kernel<<<B, 256, 0, stream>>>(
+        iq_batch, pooled_k_q, pooled_k_s, scores_buf, d_pos, d_blk_tables,
+        max_blocks, eq_cap_b, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
+    return cudaGetLastError();
+}
+
 extern "C" cudaError_t qw_batch_qsa_indexer_score_and_topk_i8(
     const uint16_t *iq_batch, const int8_t *pooled_k_q, const float *pooled_k_s,
     const qw_batch_step_desc *d_desc, int max_blocks,
@@ -744,40 +780,27 @@ extern "C" cudaError_t qw_batch_qsa_indexer_score_and_topk_i8(
     int32_t *idx_eq_blk, uint32_t *idx_eq_key,
     int32_t *topk_indices_out, int B, cudaStream_t stream
 ) {
-    if (B <= 0 || B > QW_BATCH_MAX || !d_desc || max_blocks <= 0) return cudaErrorInvalidValue;
-    cudaError_t err;
-    int score_gx = (328 + B - 1) / B;
-    dim3 sgrid(score_gx, B);
-    bd_idx_score_hist11_kernel<<<sgrid, 256, 0, stream>>>(
-        iq_batch, pooled_k_q, pooled_k_s, d_desc, max_blocks, scores_buf, idx_hist_batch, idx_meta);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
+    if (B <= 0 || B > QW_BATCH_MAX || !d_desc) return cudaErrorInvalidValue;
+    const int *d_pos = (const int *)((const char *)d_desc + offsetof(qw_batch_step_desc, pos));
+    const int32_t *const *d_bt =
+        (const int32_t *const *)((const char *)d_desc + offsetof(qw_batch_step_desc, blk_table));
+    return bd_idx_launch_common(
+        iq_batch, pooled_k_q, pooled_k_s, d_pos, d_bt, max_blocks,
+        scores_buf, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out, B, stream);
+}
 
-    int comp_gx = (164 + B - 1) / B;
-    if (comp_gx < 82) comp_gx = 82;
-    dim3 cgrid(comp_gx, B);
-    switch (B) {
-        case 1:
-            bd_idx_compact_kernel<1><<<cgrid, 256, 0, stream>>>(scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            err = cudaGetLastError(); if (err != cudaSuccess) return err;
-            bd_idx_finalize_kernel<1><<<1, 256, 0, stream>>>(iq_batch, pooled_k_q, pooled_k_s, scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            break;
-        case 2:
-            bd_idx_compact_kernel<2><<<cgrid, 256, 0, stream>>>(scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            err = cudaGetLastError(); if (err != cudaSuccess) return err;
-            bd_idx_finalize_kernel<2><<<2, 256, 0, stream>>>(iq_batch, pooled_k_q, pooled_k_s, scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            break;
-        case 3:
-            bd_idx_compact_kernel<3><<<cgrid, 256, 0, stream>>>(scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            err = cudaGetLastError(); if (err != cudaSuccess) return err;
-            bd_idx_finalize_kernel<3><<<3, 256, 0, stream>>>(iq_batch, pooled_k_q, pooled_k_s, scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            break;
-        case 4:
-            bd_idx_compact_kernel<4><<<cgrid, 256, 0, stream>>>(scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            err = cudaGetLastError(); if (err != cudaSuccess) return err;
-            bd_idx_finalize_kernel<4><<<4, 256, 0, stream>>>(iq_batch, pooled_k_q, pooled_k_s, scores_buf, d_desc, max_blocks, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out);
-            break;
-        default: return cudaErrorInvalidValue;
-    }
-    return cudaGetLastError();
+extern "C" cudaError_t qw_batch_spec_qsa_indexer_score_and_topk_i8(
+    const uint16_t *iq_batch, const int8_t *pooled_k_q, const float *pooled_k_s,
+    const qw_batch_spec_desc *d_desc, int max_blocks,
+    float *scores_buf, uint32_t *idx_hist_batch, uint32_t *idx_meta,
+    int32_t *idx_eq_blk, uint32_t *idx_eq_key,
+    int32_t *topk_indices_out, int M, cudaStream_t stream
+) {
+    if (M <= 0 || M > QW_BATCH_SPEC_MAX_M || !d_desc) return cudaErrorInvalidValue;
+    const int *d_pos = (const int *)((const char *)d_desc + offsetof(qw_batch_spec_desc, tok_pos));
+    const int32_t *const *d_bt =
+        (const int32_t *const *)((const char *)d_desc + offsetof(qw_batch_spec_desc, tok_blk_table));
+    return bd_idx_launch_common(
+        iq_batch, pooled_k_q, pooled_k_s, d_pos, d_bt, max_blocks,
+        scores_buf, idx_hist_batch, idx_meta, idx_eq_blk, idx_eq_key, topk_indices_out, M, stream);
 }

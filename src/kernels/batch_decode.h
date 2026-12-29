@@ -12,6 +12,7 @@ extern "C" {
 
 #define QW_BATCH_MAX 4
 #define QW_BATCH_MAX_SEQS 4
+#define QW_BATCH_SPEC_MAX_M 8
 
 /*
  * CUDA-Graph-capture-safe per-step descriptor (updated via 1 async H2D memcpy per step, ~112 bytes).
@@ -26,6 +27,25 @@ typedef struct {
     int mtp_pos[QW_BATCH_MAX];                 /* MTP KV pos (= pos[b]-1, or -1 to skip item b) */
     const int32_t *blk_table[QW_BATCH_MAX];    /* device logical->physical block table (NULL = identity) */
 } qw_batch_step_desc;
+
+/*
+ * CUDA-Graph-capture-safe batched speculative verify descriptor (n_seqs in 1..4, M in 1..8).
+ * Each active sequence b in [0..n_seqs-1] owns seq_n_toks[b] in {1, 2} contiguous rows starting at seq_m0[b].
+ */
+typedef struct {
+    int n_seqs;                                          /* active sequences in [1..QW_BATCH_MAX] */
+    int M;                                               /* total token rows in [1..QW_BATCH_SPEC_MAX_M] */
+    int seq_slot[QW_BATCH_MAX];                          /* physical seq slot index in [0..3] */
+    int seq_m0[QW_BATCH_MAX];                            /* base token row index in [0..M-1] */
+    int seq_n_toks[QW_BATCH_MAX];                        /* 1 or 2 (if 2, draft row is seq_m0[b] + 1) */
+    int seq_pos[QW_BATCH_MAX];                           /* base logical KV pos for sequence b */
+    int seq_rope_delta[QW_BATCH_MAX];                    /* scalar M-RoPE delta for sequence b (+1 for MTP) */
+    const int32_t *seq_blk_table[QW_BATCH_MAX];          /* device logical->physical block table */
+    int tok_seq_slot[QW_BATCH_SPEC_MAX_M];               /* physical seq slot index for row m */
+    int tok_pos[QW_BATCH_SPEC_MAX_M];                    /* logical KV pos for row m */
+    int tok_rope_delta[QW_BATCH_SPEC_MAX_M];             /* scalar M-RoPE delta for row m */
+    const int32_t *tok_blk_table[QW_BATCH_SPEC_MAX_M];   /* device logical->physical block table for row m */
+} qw_batch_spec_desc;
 
 /* --- 1. Batched Embed, Slot Gather/Scatter & Hyper-Connections (B in 1..4, 0-ULP bit-exact to B=1) --- */
 
@@ -361,6 +381,187 @@ cudaError_t qw_kv_paged_scatter_vram(
     int start_lb,
     int n_blocks,
     qw_kv_block_i8 *vram_kv,
+    cudaStream_t stream
+);
+
+/* --- 8. Lossless Batched Speculative Decode Kernels (B=1..4 seqs, D=1 -> M <= 8, 0 spills, 0-ULP) --- */
+
+/* Batched NVFP4 / INT8 shortlist draft lm_head GEMV for B in 1..4 (writes row b at y_out + b * y_stride). */
+cudaError_t qw_batch_gemv_nvfp4_shortlist_to_f32(
+    const uint8_t *qdata,
+    const uint8_t *scales,
+    const float *tensor_scale,
+    const uint16_t *X,                                 /* [B, 2048] bf16 */
+    float *y_out,                                      /* [B, y_stride] f32 */
+    size_t y_stride,
+    int B,
+    int v_short,
+    int tail_start,
+    int vocab_size,
+    int K,
+    cudaStream_t stream
+);
+
+cudaError_t qw_batch_gemv_i8_shortlist_to_f32(
+    const int8_t *W_q,
+    const float *W_s,
+    const uint16_t *X,                                 /* [B, K] bf16 */
+    float *y_out,                                      /* [B, y_stride] f32 */
+    size_t y_stride,
+    int B,
+    int v_short,
+    int tail_start,
+    int vocab_size,
+    int K,
+    cudaStream_t stream
+);
+
+/* Multi-seq M<=8 PLE step: updates conv_state_slots in-place to post-m0, saves m1 norm_conv to spec_norm_conv[b]. */
+cudaError_t qw_batch_spec_ple_step_i8(
+    const uint8_t *ple_fp8,                            /* [M, 2048] fp8 */
+    uint16_t *res_hc,                                  /* [M, 8192] bf16 */
+    const int8_t *key_proj_q, const float *key_proj_s,
+    const int8_t *value_proj_q, const float *value_proj_s,
+    const uint16_t *norm_key, const uint16_t *norm_query,
+    const uint16_t *norm_conv, const uint16_t *conv1d_w,
+    uint16_t *const conv_state_slots[QW_BATCH_MAX],
+    const qw_batch_spec_desc *d_desc,
+    uint16_t *spec_norm_conv,                          /* [QW_BATCH_MAX, 8192] bf16 */
+    uint16_t *buf_emb, uint16_t *buf_key, uint16_t *buf_query,
+    uint16_t *buf_val, uint16_t *buf_gated, uint16_t *buf_norm_conv,
+    int M,
+    float eps,
+    cudaStream_t stream
+);
+
+/* Multi-seq M<=8 GDN conv1d: updates conv_state_slots to post-m0, saves m1 qkv_in to spec_qkv_in[b]. */
+cudaError_t qw_batch_spec_gdn_conv1d_step(
+    const uint16_t *qkv_in,                            /* [M, 8192] bf16 */
+    const uint16_t *conv_w,                            /* [8192, 4] bf16 */
+    uint16_t *const conv_state_slots[QW_BATCH_MAX],
+    const qw_batch_spec_desc *d_desc,
+    uint16_t *qkv_out,                                 /* [M, 8192] bf16 */
+    uint16_t *spec_qkv_in,                             /* [QW_BATCH_MAX, 8192] bf16 */
+    cudaStream_t stream
+);
+
+/* Multi-seq M<=8 GDN recurrent: updates state_slots to post-m0, computes m1 in-register & saves spec_*[b]. */
+cudaError_t qw_batch_spec_gdn_recurrent_step(
+    const uint16_t *qkv_conv,                          /* [M, 8192] bf16 */
+    const uint16_t *b_in,                              /* [M, 32] bf16 */
+    const uint16_t *a_in,                              /* [M, 32] bf16 */
+    const uint16_t *a_log,                             /* [32] bf16 */
+    const uint16_t *dt_bias,                           /* [32] bf16 */
+    float *const state_slots[QW_BATCH_MAX],
+    const qw_batch_spec_desc *d_desc,
+    uint16_t *core_out,                                /* [M, 4096] bf16 */
+    uint16_t *spec_qkv_conv,                           /* [QW_BATCH_MAX, 8192] bf16 */
+    uint16_t *spec_a,                                  /* [QW_BATCH_MAX, 32] bf16 */
+    uint16_t *spec_b,                                  /* [QW_BATCH_MAX, 32] bf16 */
+    cudaStream_t stream
+);
+
+/* Multi-seq M<=8 paired QSA prep (trunk full or MTP KV-only) + exact post-m0 tail_buf/tp3 backup. */
+cudaError_t qw_batch_spec_qsa_prep_all_i8(
+    const uint16_t *qg_interleaved,                    /* [M, 8192] bf16 or NULL when is_mtp_kv_only */
+    const uint16_t *k_raw,                             /* [M, 512] bf16 */
+    const uint16_t *v_raw,                             /* [M, 512] bf16 */
+    const uint16_t *idx_qk,                            /* [M, 640] bf16 */
+    const uint16_t *q_norm,                            /* [256] bf16 or NULL when is_mtp_kv_only */
+    const uint16_t *k_norm,                            /* [256] bf16 */
+    const uint16_t *idx_q_norm,                        /* [128] bf16 or NULL when is_mtp_kv_only */
+    const uint16_t *idx_k_norm,                        /* [128] bf16 */
+    const qw_batch_spec_desc *d_desc,
+    int is_mtp_kv_only,
+    int hot_blocks,
+    float eps,
+    float rope_theta,
+    uint16_t *q_out,                                   /* [M, 4096] bf16 or NULL when is_mtp_kv_only */
+    uint16_t *gate_out,                                /* [M, 4096] bf16 or NULL when is_mtp_kv_only */
+    qw_kv_block_i8 *vram_kv,
+    qw_kv_block_i8 *host_kv_dev,
+    int32_t *vram_slot,
+    uint16_t *iq_out,                                  /* [M, 512] bf16 or NULL when is_mtp_kv_only */
+    uint16_t *const tail_buf_slots[QW_BATCH_MAX],
+    int32_t *const tail_pos3d_slots[QW_BATCH_MAX],
+    uint16_t *tail_bak_layer,                          /* [QW_BATCH_MAX, 4, 128] bf16 or NULL */
+    int32_t *tp3_bak_layer,                            /* [QW_BATCH_MAX, 3] i32 or NULL */
+    int8_t *pooled_k_q,
+    float *pooled_k_s,
+    cudaStream_t stream
+);
+
+/* Multi-seq M<=8 paged 1M QSA indexer score + top-512 (0-ULP identical to B=1). */
+cudaError_t qw_batch_spec_qsa_indexer_score_and_topk_i8(
+    const uint16_t *iq_batch,                          /* [M, 512] bf16 */
+    const int8_t *pooled_k_q,
+    const float *pooled_k_s,
+    const qw_batch_spec_desc *d_desc,
+    int max_blocks,
+    float *scores_buf,                                 /* [M, max_blocks] f32 */
+    uint32_t *idx_hist_batch,                          /* [M, 2048] u32 */
+    uint32_t *idx_meta,                                /* [16] u32 */
+    int32_t *idx_eq_blk,                               /* [65536] i32 */
+    uint32_t *idx_eq_key,                              /* [65536] u32 */
+    int32_t *topk_indices_out,                         /* [M, 2051] i32 */
+    int M,
+    cudaStream_t stream
+);
+
+/* Single-pass commit of GDN states (30 layers), GDN convs (30 layers), and PLE convs for accepted seqs. */
+cudaError_t qw_batch_spec_commit_gdn_ple(
+    float *const gdn_state_base[QW_BATCH_MAX],         /* per-slot contiguous [30, 32, 128, 128] f32 */
+    uint16_t *const gdn_conv_base[QW_BATCH_MAX],       /* per-slot contiguous [30, 8192, 3] bf16 */
+    uint16_t *const ple_conv_slots[QW_BATCH_MAX],      /* per-slot [8192, 9] bf16 */
+    const uint16_t *spec_gdn_qkv_in_all,               /* [30, 4, 8192] bf16 */
+    const uint16_t *spec_gdn_qkv_conv_all,             /* [30, 4, 8192] bf16 */
+    const uint16_t *spec_gdn_a_all,                    /* [30, 4, 32] bf16 */
+    const uint16_t *spec_gdn_b_all,                    /* [30, 4, 32] bf16 */
+    const uint16_t *spec_ple_norm_conv,                /* [4, 8192] bf16 */
+    const uint16_t *const *d_a_log_ptrs,               /* [30] device ptrs */
+    const uint16_t *const *d_dt_bias_ptrs,             /* [30] device ptrs */
+    const int seq_slots[QW_BATCH_MAX],                 /* physical slot per item b (0..3) */
+    uint32_t commit_mask,                              /* bit b set => commit item b */
+    cudaStream_t stream
+);
+
+/* Single-launch restore of all 10 trunk QSA tail_bufs & tail_pos3ds to post-m0 state for rejected seqs. */
+cudaError_t qw_batch_spec_restore_qsa_tails(
+    uint16_t *const *d_seq0_tail_ptrs,                 /* device [>=10] tail_buf ptrs for slot 0 */
+    uint16_t *const seq_tail_base[QW_BATCH_MAX],       /* slot 1..3 contiguous [n_qsa, 4, 128] bf16 */
+    int32_t *const seq_tp3_base[QW_BATCH_MAX],         /* slot 0..3 contiguous [11, 3] i32 */
+    const uint16_t *tail_bak_all,                      /* [10, 4, 4, 128] bf16 */
+    const int32_t *tp3_bak_all,                        /* [10, 4, 3] i32 */
+    const int seq_slots[QW_BATCH_MAX],
+    uint32_t restore_mask,                             /* bit b set => restore item b */
+    cudaStream_t stream
+);
+
+/* Scatter chosen rows src_batch[row_idx[b]] -> dst_slots[seq_slots[b]] (dim_bf16 = 2048 or 8192). */
+cudaError_t qw_batch_spec_scatter_rows(
+    const uint16_t *src_batch,
+    uint16_t *const dst_slots[QW_BATCH_MAX],
+    const int seq_slots[QW_BATCH_MAX],
+    const int row_idx[QW_BATCH_MAX],
+    int n_items,
+    int dim_bf16,
+    cudaStream_t stream
+);
+
+/* Gather M_mtp (1..8) prev_res_hc vectors from arbitrary device ptrs into contiguous dst_hc_batch[M_mtp, 8192]. */
+cudaError_t qw_batch_spec_gather_mtp_prev_hc(
+    const uint16_t *const src_ptrs[QW_BATCH_SPEC_MAX_M],
+    uint16_t *dst_hc_batch,
+    int M_mtp,
+    cudaStream_t stream
+);
+
+/* Single-launch multi-seq presence bit set: d_presence_ptrs[k][tokens[k]] = 1 for k in 0..n_tokens-1 (<=8). */
+cudaError_t qw_batch_set_presence_multi(
+    uint8_t *const d_presence_ptrs[QW_BATCH_SPEC_MAX_M],
+    const int32_t tokens[QW_BATCH_SPEC_MAX_M],
+    int n_tokens,
+    int vocab_size,
     cudaStream_t stream
 );
 
