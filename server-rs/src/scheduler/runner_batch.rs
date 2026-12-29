@@ -1,20 +1,81 @@
+#[path = "runner_batch_decode.rs"]
+mod decode;
+
 use std::collections::VecDeque;
-use std::ptr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+use decode::{
+    adaptive_prefill_chunk_size, poll_solo_promotion_hysteresis, reset_solo_hysteresis,
+    run_batch_decode_step, should_skip_slot_save_on_retire,
+};
+
 use super::request::{ActiveReq, ReqPhase};
 use super::{
     drain_incoming, is_stop_tok, job_is_cancelled, job_matches_active_model, reject_job_early,
-    AppState, ClearSlotReq, SchedJob, SchedMode, SchedMsg, BATCH_PREFILL_CHUNK_INTERLEAVED,
-    BATCH_PREFILL_CHUNK_SOLO, BATCH_SHORT_PREFILL_FAST_ADMIT,
+    AppState, ClearSlotReq, SchedJob, SchedMode, SchedMsg, BATCH_SHORT_PREFILL_FAST_ADMIT,
 };
-use crate::ffi::{
-    CachedImageSpan, EngineErr, PreppedImage, QwBatchStepItem, QwSampling, QwenEngine,
-    QW_MAX_BATCH, QW_MAX_SLOTS,
-};
+use crate::ffi::{CachedImageSpan, EngineErr, PreppedImage, QwenEngine, QW_MAX_BATCH, QW_MAX_SLOTS};
 use crate::tokenizer::IMAGE_TOKEN_ID;
+
+#[inline]
+fn any_active_peer(active: &[Box<ActiveReq>]) -> bool {
+    active.iter().any(|r| {
+        !matches!(r.phase, ReqPhase::Done)
+            && !r.disconnected
+            && r.cancel_flag.load(Ordering::Acquire) == 0
+            && !r.sse.is_closed()
+    })
+}
+
+fn sample_first_batch_token(eng: &mut QwenEngine, state: &AppState, req: &mut ActiveReq) {
+    if let Some(rtx) = req.ready_tx.take() {
+        let _ = rtx.send(Ok(()));
+    }
+    if req.is_cancelled() {
+        req.phase = ReqPhase::Done;
+        return;
+    }
+    req.sse.send_start(
+        req.prompt_tokens.len(),
+        req.cached_tokens,
+        &mut req.disconnected,
+    );
+    let seq_id = req.seq_id;
+    let sampling = req.sampling;
+    let need_ext = req.need_ext_sample();
+    let top_lp = req.logprobs_top_k;
+    let sample_res = if need_ext {
+        let ext = req.sampling_ext.clone();
+        let mask = req.allowed_mask_with_id();
+        eng.batch_sample_seq_ext_cached(seq_id, &sampling, Some(&ext), mask, top_lp)
+    } else {
+        let mask = req.allowed_mask_with_id();
+        eng.batch_sample_seq_cached(seq_id, &sampling, mask)
+            .map(|t| (t, None))
+    };
+    match sample_res {
+        Ok((tok_0, lp_0)) => {
+            req.t_first_tok = Some(Instant::now());
+            if is_stop_tok(tok_0) {
+                req.finish_reason = "stop";
+                req.phase = ReqPhase::Done;
+                return;
+            }
+            req.process_token_with_lp(tok_0, lp_0, state, false);
+            req.phase = if req.is_stopped_after_token() {
+                ReqPhase::Done
+            } else {
+                ReqPhase::Decoding { pending_tok: tok_0 }
+            };
+        }
+        Err(e) => {
+            req.error = Some(e);
+            req.phase = ReqPhase::Done;
+        }
+    }
+}
 
 fn admit_batch_request(
     eng: &mut QwenEngine,
@@ -172,82 +233,18 @@ fn admit_batch_request(
     ));
 
     if prefilled_tokens == 0 {
-        // Exact 100% cache hit in batch mode: logits restored by qw_batch_load_slot.
+        // Exact 100% cache hit in batch mode: logits restored by radix/slot load.
         state
             .telemetry
             .last_prefix_reused
             .store(suffix_start as u64, Ordering::Relaxed);
         state.telemetry.last_prefilled.store(0, Ordering::Relaxed);
-        if let Some(rtx) = req.ready_tx.take() {
-            let _ = rtx.send(Ok(()));
-        }
-        if req.is_cancelled() {
-            let _ = eng.batch_free_seq(seq_id);
-            let spec_after = eng.spec_stats();
-            req.finalize_and_log(state, None, spec_after, eng.slot_count(), 0, Instant::now());
+        sample_first_batch_token(eng, state, &mut req);
+        if matches!(req.phase, ReqPhase::Done) {
+            let peers_active = any_active_peer(active);
+            let skip_save = req.disconnected && req.t_first_tok.is_none();
+            retire_single_batch_req(eng, state, *req, active.len(), peers_active, !skip_save);
             return;
-        }
-        req.sse.send_start(
-            req.prompt_tokens.len(),
-            req.cached_tokens,
-            &mut req.disconnected,
-        );
-        let sampling = req.sampling;
-        let need_ext = req.need_ext_sample();
-        let top_lp = req.logprobs_top_k;
-        let sample_res = if need_ext {
-            let ext = req.sampling_ext.clone();
-            let mask = req.allowed_mask_with_id();
-            eng.batch_sample_seq_ext_cached(seq_id, &sampling, Some(&ext), mask, top_lp)
-        } else {
-            let mask = req.allowed_mask_with_id();
-            eng.batch_sample_seq_cached(seq_id, &sampling, mask)
-                .map(|t| (t, None))
-        };
-        match sample_res {
-            Ok((tok_0, lp_0)) => {
-                req.t_first_tok = Some(Instant::now());
-                if is_stop_tok(tok_0) {
-                    req.finish_reason = "stop";
-                    let _ = eng.batch_save_to_slot(seq_id, req.slot_id, &state.telemetry);
-                    let pos = eng.batch_seq_pos(seq_id);
-                    let _ = eng.batch_free_seq(seq_id);
-                    let spec_after = eng.spec_stats();
-                    req.finalize_and_log(
-                        state,
-                        None,
-                        spec_after,
-                        eng.slot_count(),
-                        pos,
-                        Instant::now(),
-                    );
-                    return;
-                }
-                req.process_token_with_lp(tok_0, lp_0, state, false);
-                if req.is_stopped_after_token() {
-                    let _ = eng.batch_save_to_slot(seq_id, req.slot_id, &state.telemetry);
-                    let pos = eng.batch_seq_pos(seq_id);
-                    let _ = eng.batch_free_seq(seq_id);
-                    let spec_after = eng.spec_stats();
-                    req.finalize_and_log(
-                        state,
-                        None,
-                        spec_after,
-                        eng.slot_count(),
-                        pos,
-                        Instant::now(),
-                    );
-                    return;
-                }
-                req.phase = ReqPhase::Decoding { pending_tok: tok_0 };
-            }
-            Err(e) => {
-                let _ = eng.batch_free_seq(seq_id);
-                req.error = Some(e);
-                let spec_after = eng.spec_stats();
-                req.finalize_and_log(state, None, spec_after, eng.slot_count(), 0, Instant::now());
-                return;
-            }
         }
     }
 
@@ -417,54 +414,82 @@ fn step_batch_prefill_chunk(
         .telemetry
         .last_prefilled
         .store(req.prefilled_tokens as u64, Ordering::Relaxed);
+    sample_first_batch_token(eng, state, req);
+}
 
-    if let Some(rtx) = req.ready_tx.take() {
-        let _ = rtx.send(Ok(()));
+fn retire_single_batch_req(
+    eng: &mut QwenEngine,
+    state: &AppState,
+    mut req: ActiveReq,
+    remaining_active_len: usize,
+    peers_still_active: bool,
+    allow_cache_save: bool,
+) {
+    let t_decode_end = Instant::now();
+    let seq_pos = eng.batch_seq_pos(req.seq_id);
+    if matches!(req.phase, ReqPhase::Prefilling { .. }) && req.disconnected {
+        req.cancelled_in_prefill = true;
     }
 
-    if req.is_cancelled() {
-        req.phase = ReqPhase::Done;
-        return;
+    // Retain valid prefix+generation state in GPU Radix Cache (zero-copy) BEFORE freeing seq.
+    // While peer streams remain active and Radix retained the sequence, skip the ~200 ms host
+    // KV slot copy so active peer streams suffer 0 ms stall; still save to slot on retire-to-Idle
+    // or whenever Radix did not retain the sequence (multimodal, rope_delta != 0, or low budget).
+    if allow_cache_save && req.error.is_none() && !req.cancelled_in_prefill && seq_pos > 0 {
+        let rope_delta = eng.batch_seq_rope_delta(req.seq_id);
+        let radix_retained_ok = if req.n_images == 0 {
+            match eng.batch_radix_insert(req.seq_id) {
+                Ok(retained) => retained,
+                Err(e) => {
+                    eprintln!(
+                        "[server-rs] turn #{} warning: batch_radix_insert(seq={}) failed: {e}",
+                        req.turn_id, req.seq_id
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !should_skip_slot_save_on_retire(
+            peers_still_active,
+            req.n_images,
+            rope_delta,
+            radix_retained_ok,
+        ) {
+            if let Err(e) = eng.batch_save_to_slot(req.seq_id, req.slot_id, &state.telemetry) {
+                eprintln!(
+                    "[server-rs] turn #{} warning: batch_save_to_slot(seq={}, slot={}) failed: {e}",
+                    req.turn_id, req.seq_id, req.slot_id
+                );
+            }
+        }
+    }
+    if eng.batch_seq_is_active(req.seq_id) {
+        if let Err(e) = eng.batch_free_seq(req.seq_id) {
+            eprintln!(
+                "[server-rs] turn #{} warning: batch_free_seq({}) failed: {e}",
+                req.turn_id, req.seq_id
+            );
+        }
     }
 
-    req.sse.send_start(
-        req.prompt_tokens.len(),
-        req.cached_tokens,
-        &mut req.disconnected,
-    );
-    let seq_id = req.seq_id;
-    let sampling = req.sampling;
-    let need_ext = req.need_ext_sample();
-    let top_lp = req.logprobs_top_k;
-    let sample_res = if need_ext {
-        let ext = req.sampling_ext.clone();
-        let mask = req.allowed_mask_with_id();
-        eng.batch_sample_seq_ext_cached(seq_id, &sampling, Some(&ext), mask, top_lp)
+    // Refresh lock-free telemetry BEFORE sending [DONE] so immediate GET /v1/memory sees latest state.
+    state
+        .telemetry
+        .active_batch_size
+        .store(remaining_active_len as u64, Ordering::Relaxed);
+    eng.sync_slot_telemetry(&state.telemetry);
+    let spec_after = eng.spec_stats();
+    state.telemetry.store_spec_stats(&spec_after);
+    let mem_info = if remaining_active_len == 0 {
+        state.mem_snap.update_from_engine(eng, &state.telemetry)
     } else {
-        let mask = req.allowed_mask_with_id();
-        eng.batch_sample_seq_cached(seq_id, &sampling, mask)
-            .map(|t| (t, None))
+        None
     };
-    match sample_res {
-        Ok((tok_0, lp_0)) => {
-            req.t_first_tok = Some(Instant::now());
-            if is_stop_tok(tok_0) {
-                req.finish_reason = "stop";
-                req.phase = ReqPhase::Done;
-                return;
-            }
-            req.process_token_with_lp(tok_0, lp_0, state, false);
-            if req.is_stopped_after_token() {
-                req.phase = ReqPhase::Done;
-            } else {
-                req.phase = ReqPhase::Decoding { pending_tok: tok_0 };
-            }
-        }
-        Err(e) => {
-            req.error = Some(e);
-            req.phase = ReqPhase::Done;
-        }
-    }
+    let n_slots = eng.slot_count();
+    req.phase = ReqPhase::Done;
+    req.finalize_and_log(state, mem_info, spec_after, n_slots, seq_pos, t_decode_end);
 }
 
 fn retire_done_batch_requests(
@@ -479,52 +504,14 @@ fn retire_done_batch_requests(
             i += 1;
             continue;
         }
-        let mut req = active.remove(i);
-        let t_decode_end = Instant::now();
-        let seq_pos = eng.batch_seq_pos(req.seq_id);
-        if matches!(req.phase, ReqPhase::Prefilling { .. }) && req.disconnected {
-            req.cancelled_in_prefill = true;
-        }
-
-        // Save valid prefix+generation state to prefix-cache slot unless cancelled mid-prefill or errored.
-        if req.error.is_none() && !req.cancelled_in_prefill && seq_pos > 0 {
-            if let Err(e) = eng.batch_save_to_slot(req.seq_id, req.slot_id, &state.telemetry) {
-                eprintln!(
-                    "[server-rs] turn #{} warning: batch_save_to_slot(seq={}, slot={}) failed: {e}",
-                    req.turn_id, req.seq_id, req.slot_id
-                );
-            }
-        }
-        if eng.batch_seq_is_active(req.seq_id) {
-            if let Err(e) = eng.batch_free_seq(req.seq_id) {
-                eprintln!(
-                    "[server-rs] turn #{} warning: batch_free_seq({}) failed: {e}",
-                    req.turn_id, req.seq_id
-                );
-            }
-        }
-
-        // Refresh lock-free telemetry BEFORE sending [DONE] so immediate GET /v1/memory sees latest state.
-        state
-            .telemetry
-            .active_batch_size
-            .store(active.len() as u64, Ordering::Relaxed);
-        eng.sync_slot_telemetry(&state.telemetry);
-        let spec_after = eng.spec_stats();
-        state.telemetry.store_spec_stats(&spec_after);
-        let mem_info = if active.is_empty() {
-            state.mem_snap.update_from_engine(eng, &state.telemetry)
-        } else {
-            None
-        };
-        let n_slots = eng.slot_count();
-        req.phase = ReqPhase::Done;
-        req.finalize_and_log(state, mem_info, spec_after, n_slots, seq_pos, t_decode_end);
+        let req = active.remove(i);
+        let peers_still_active = any_active_peer(active);
+        retire_single_batch_req(eng, state, *req, active.len(), peers_still_active, true);
     }
 }
 
 /// Runs ONE step of `SchedMode::Batched` (B=1..4 continuous batching, chunked prefill interleaving,
-/// radix sharing, parallel grammar masks, and post-step extended sampling/logprobs).
+/// radix sharing, batched speculative decode, persistent mask pool, and post-step ext sampling).
 /// Returns `None` on scheduler shutdown, or `Some(next_mode)` to continue.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_batched_mode(
@@ -538,6 +525,7 @@ pub(super) fn step_batched_mode(
     mut active: Vec<Box<ActiveReq>>,
 ) -> Option<SchedMode> {
     if drain_incoming(rx, waiting, pending_clears, eng, state) {
+        reset_solo_hysteresis();
         for r in active.drain(..) {
             let _ = eng.batch_free_seq(r.seq_id);
         }
@@ -564,13 +552,30 @@ pub(super) fn step_batched_mode(
     // 2. Retire any requests cancelled before stepping.
     retire_done_batch_requests(eng, state, &mut active);
 
-    // 3. Interleaved Chunked Prefill:
+    // 3. Adaptive Interleaved Chunked Prefill:
     let n_decoding_before = active
         .iter()
         .filter(|r| matches!(r.phase, ReqPhase::Decoding { .. }))
         .count();
+    let max_ctx_pos = active
+        .iter()
+        .map(|r| {
+            let seq_pos = eng.batch_seq_pos(r.seq_id).max(0) as usize;
+            match r.phase {
+                ReqPhase::Prefilling { cursor, .. } => seq_pos.max(cursor),
+                _ => seq_pos,
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let chunk_sz = adaptive_prefill_chunk_size(n_decoding_before, max_ctx_pos);
+    let fast_admit_thresh = if n_decoding_before >= 2 {
+        BATCH_SHORT_PREFILL_FAST_ADMIT.min(chunk_sz)
+    } else {
+        BATCH_SHORT_PREFILL_FAST_ADMIT
+    };
 
-    // First fast-admit any short prefilling requests (<= BATCH_SHORT_PREFILL_FAST_ADMIT tok).
+    // First fast-admit any short prefilling requests (<= fast_admit_thresh tok).
     let mut ran_any_prefill = false;
     for idx in 0..active.len() {
         let rem = match active[idx].phase {
@@ -579,13 +584,13 @@ pub(super) fn step_batched_mode(
             }
             _ => continue,
         };
-        if rem <= BATCH_SHORT_PREFILL_FAST_ADMIT {
-            step_batch_prefill_chunk(eng, state, &mut active[idx], BATCH_SHORT_PREFILL_FAST_ADMIT);
+        if rem <= fast_admit_thresh {
+            step_batch_prefill_chunk(eng, state, &mut active[idx], fast_admit_thresh);
             ran_any_prefill = true;
         }
     }
 
-    // Then advance ONE long prefilling request by 1 chunk (round-robin, zero heap alloc).
+    // Then advance ONE long prefilling request by 1 adaptive chunk (round-robin, zero heap alloc).
     if !active.is_empty() {
         let mut prefill_idxs = [0usize; QW_MAX_BATCH];
         let mut n_prefill = 0usize;
@@ -598,11 +603,6 @@ pub(super) fn step_batched_mode(
         if n_prefill > 0 {
             let pick = prefill_idxs[*prefill_rr % n_prefill];
             *prefill_rr = prefill_rr.wrapping_add(1);
-            let chunk_sz = if n_decoding_before > 0 {
-                BATCH_PREFILL_CHUNK_INTERLEAVED
-            } else {
-                BATCH_PREFILL_CHUNK_SOLO
-            };
             step_batch_prefill_chunk(eng, state, &mut active[pick], chunk_sz);
             ran_any_prefill = true;
         }
@@ -627,7 +627,10 @@ pub(super) fn step_batched_mode(
         retire_done_batch_requests(eng, state, &mut active);
     }
 
-    // 5. Batched Multi-Sequence Decode Step (ONE shared trunk pass + 1-sync sample for B=1..4; 0 heap alloc!).
+    // 5. Batched Multi-Sequence Decode Step:
+    //    - When MTP is enabled and no stream needs extended penalties/logprobs, run lossless
+    //      batched speculative decoding (B=1..4, D=1 -> M <= 8 verify + overlapped mask callback).
+    //    - Otherwise fall back to batch_decode_step_cached + persistent worker pool masks.
     let mut decoding_idxs = [0usize; QW_MAX_BATCH];
     let mut n_decoding = 0usize;
     for (i, r) in active.iter().enumerate() {
@@ -637,135 +640,21 @@ pub(super) fn step_batched_mode(
         }
     }
 
-    if n_decoding > 0 {
-        // Parallelize constrained mask building across CPU cores whenever >= 2 batch
-        // streams need fresh grammar masks on this step!
-        let n_dirty_masks = decoding_idxs[..n_decoding]
-            .iter()
-            .filter(|&&idx| active[idx].needs_mask_rebuild())
-            .count();
-        if n_dirty_masks >= 2 {
-            std::thread::scope(|sc| {
-                for r in active.iter_mut() {
-                    if matches!(r.phase, ReqPhase::Decoding { .. }) && r.needs_mask_rebuild() {
-                        sc.spawn(move || {
-                            let _ = r.allowed_mask_with_id();
-                        });
-                    }
-                }
-            });
-        }
-
-        let zero_item = QwBatchStepItem {
-            seq_id: 0,
-            token: 0,
-            sampling: QwSampling {
-                temperature: 0.0,
-                top_p: 1.0,
-                top_k: 0,
-                min_p: 0.0,
-                presence_penalty: 0.0,
-                seed: 1,
-            },
-            allowed_mask: ptr::null(),
-            skip_sample: 0,
-        };
-        let mut items = [zero_item; QW_MAX_BATCH];
-        let mut mask_ids = [0u64; QW_MAX_BATCH];
-        let mut ext_skip = [false; QW_MAX_BATCH];
-        for (k, &idx) in decoding_idxs[..n_decoding].iter().enumerate() {
-            let req = &mut *active[idx];
-            let pending_tok = match req.phase {
-                ReqPhase::Decoding { pending_tok } => pending_tok,
-                _ => unreachable!(),
-            };
-            let need_ext = req.need_ext_sample();
-            ext_skip[k] = need_ext;
-            let (mask_ptr, mask_id) = if need_ext {
-                (ptr::null(), 0)
-            } else {
-                req.allowed_mask_ptr_and_id()
-            };
-            mask_ids[k] = mask_id;
-            items[k] = QwBatchStepItem {
-                seq_id: req.seq_id,
-                token: pending_tok,
-                sampling: req.sampling,
-                allowed_mask: mask_ptr,
-                skip_sample: if need_ext { 1 } else { 0 },
-            };
-        }
-
-        let mut out_tokens = [0i32; QW_MAX_BATCH];
-        let n_items = n_decoding;
-        match eng.batch_decode_step_cached(
-            &items[..n_items],
-            &mask_ids[..n_items],
-            &mut out_tokens[..n_items],
-        ) {
-            Ok(()) => {
-                state.telemetry.batch_steps.fetch_add(1, Ordering::Relaxed);
-                state
-                    .telemetry
-                    .batch_tokens
-                    .fetch_add(n_items as u64, Ordering::Relaxed);
-                for (k, &idx) in decoding_idxs[..n_decoding].iter().enumerate() {
-                    let req = &mut *active[idx];
-                    let sampled = if ext_skip[k] {
-                        let seq_id = req.seq_id;
-                        let sampling = req.sampling;
-                        let ext = req.sampling_ext.clone();
-                        let top_lp = req.logprobs_top_k;
-                        let mask = req.allowed_mask_with_id();
-                        eng.batch_sample_seq_ext_cached(
-                            seq_id,
-                            &sampling,
-                            Some(&ext),
-                            mask,
-                            top_lp,
-                        )
-                    } else {
-                        Ok((out_tokens[k], None))
-                    };
-                    match sampled {
-                        Ok((tid, lp)) => {
-                            if is_stop_tok(tid) {
-                                req.finish_reason = "stop";
-                                req.phase = ReqPhase::Done;
-                            } else {
-                                req.process_token_with_lp(tid, lp, state, false);
-                                if req.is_stopped_after_token() {
-                                    req.phase = ReqPhase::Done;
-                                } else {
-                                    req.phase = ReqPhase::Decoding { pending_tok: tid };
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            req.error = Some(e);
-                            req.phase = ReqPhase::Done;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                for &idx in &decoding_idxs[..n_decoding] {
-                    active[idx].error = Some(e.clone());
-                    active[idx].phase = ReqPhase::Done;
-                }
-            }
-        }
-    }
+    run_batch_decode_step(eng, state, &mut active, &decoding_idxs[..n_decoding]);
 
     // 6. Retire finished / cancelled requests.
     retire_done_batch_requests(eng, state, &mut active);
 
-    // 7. Transition back to Idle or B=1 fast path (including promoting a lone surviving
-    //    seq != 0 back to primary B=1 MTP when remaining tokens justify migration!).
+    // 7. Transition back to Idle or B=1 fast path:
+    //    - Instant zero-copy release when `batch_can_use_b1_fast(seq_id)` (< 0.05 ms).
+    //    - Hysteresis (16 steps / 40 ms + waiting.is_empty() + rem_toks >= 96) before paying
+    //      the host-slot migration copy for `seq_id != 0` (or non-identity seq 0), avoiding
+    //      ping-pong thrashing while B=1 inside Batched mode still runs D=1 speculative decode.
     let no_same_model_waiting = waiting
         .front()
         .map_or(true, |j| !job_matches_active_model(j, cur_idx));
     if active.is_empty() {
+        reset_solo_hysteresis();
         state
             .telemetry
             .active_batch_size
@@ -777,21 +666,25 @@ pub(super) fn step_batched_mode(
     {
         let seq_id = active[0].seq_id;
         let slot_id = active[0].slot_id;
-        if seq_id == 0 && eng.batch_can_use_b1_fast(0) {
+        if eng.batch_can_use_b1_fast(seq_id) {
+            reset_solo_hysteresis();
             if eng.batch_release_to_b1_fast(slot_id).is_ok() {
                 let req0 = active.pop().unwrap();
                 Some(SchedMode::Single(req0))
             } else {
                 Some(SchedMode::Batched(active))
             }
-        } else if eng.use_mtp
+        } else if waiting.is_empty()
+            && eng.use_mtp
             && !active[0].need_ext_sample()
             && !active[0].promotion_attempted
-            && active[0]
-                .max_tokens
-                .saturating_sub(active[0].completion_tokens)
-                >= 8
         {
+            let rem_toks = active[0]
+                .max_tokens
+                .saturating_sub(active[0].completion_tokens);
+            if !poll_solo_promotion_hysteresis(active[0].turn_id, rem_toks) {
+                return Some(SchedMode::Batched(active));
+            }
             active[0].promotion_attempted = true;
             match eng.batch_promote_seq_to_b1_fast(seq_id, slot_id, &state.telemetry) {
                 Ok(()) => {
@@ -815,9 +708,11 @@ pub(super) fn step_batched_mode(
                 }
             }
         } else {
+            reset_solo_hysteresis();
             Some(SchedMode::Batched(active))
         }
     } else {
+        reset_solo_hysteresis();
         Some(SchedMode::Batched(active))
     }
 }

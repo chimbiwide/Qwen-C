@@ -1,4 +1,9 @@
 use std::ffi::{c_char, c_float, c_int, c_void};
+use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::grammar::ConstrainedDecoder;
+use crate::tokenizer::THINK_END_ID;
 
 pub const QW_KV_BF16: c_int = 0;
 pub const QW_KV_INT8: c_int = 1;
@@ -125,6 +130,318 @@ pub struct QwBatchStepItem {
     pub sampling: QwSampling,
     pub allowed_mask: *const u32,
     pub skip_sample: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QwBatchSpecItem {
+    pub seq_id: c_int,
+    pub token: i32,
+    pub max_new: c_int,
+    pub sampling: QwSampling,
+    pub mask_row0: *const u32,
+    pub mask_id_row0: u64,
+}
+
+pub(super) type QwBatchSpecMaskCb = extern "C" fn(
+    ctx: *mut c_void,
+    n_items: c_int,
+    draft_tokens: *const i32,
+    out_masks_r1: *mut *const u32,
+    out_mask_ids_r1: *mut u64,
+) -> c_int;
+
+const MASK_POOL_WORKERS: usize = 3;
+
+struct MaskPoolState {
+    generation: u64,
+    job_fn: Option<unsafe fn(*mut u8, usize)>,
+    job_ctx: *mut u8,
+    n_workers_active: usize,
+    completed: usize,
+    panicked: bool,
+}
+
+// SAFETY: `MaskPoolState` is only accessed under `MaskPoolShared::state`, and `run_indexed`
+// joins all active workers before returning or unwinding, keeping `job_ctx` valid throughout.
+unsafe impl Send for MaskPoolState {}
+
+struct MaskPoolShared {
+    state: Mutex<MaskPoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct MaskWorkerPool {
+    call_lock: Mutex<()>,
+    shared: Arc<MaskPoolShared>,
+    n_workers: usize,
+}
+
+impl MaskWorkerPool {
+    fn new() -> Self {
+        let shared = Arc::new(MaskPoolShared {
+            state: Mutex::new(MaskPoolState {
+                generation: 0,
+                job_fn: None,
+                job_ctx: ptr::null_mut(),
+                n_workers_active: 0,
+                completed: 0,
+                panicked: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut n_workers = 0usize;
+        for worker_idx in 0..MASK_POOL_WORKERS {
+            let sh = Arc::clone(&shared);
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("qwen-mask-{}", worker_idx + 1))
+                .spawn(move || {
+                    let mut last_gen = 0u64;
+                    loop {
+                        let (f, ctx, task_idx) = {
+                            let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.generation == last_gen || worker_idx >= st.n_workers_active {
+                                st = sh.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            last_gen = st.generation;
+                            (st.job_fn.unwrap(), st.job_ctx, worker_idx + 1)
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                            f(ctx, task_idx);
+                        }));
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if res.is_err() {
+                            st.panicked = true;
+                        }
+                        st.completed += 1;
+                        if st.completed == st.n_workers_active {
+                            sh.done_cv.notify_one();
+                        }
+                    }
+                });
+            if spawn_res.is_ok() {
+                n_workers += 1;
+            } else {
+                break;
+            }
+        }
+        Self {
+            call_lock: Mutex::new(()),
+            shared,
+            n_workers,
+        }
+    }
+
+    fn run_indexed<F: Fn(usize) + Sync>(&self, n_tasks: usize, f: F) {
+        if n_tasks == 0 {
+            return;
+        }
+        if n_tasks == 1 || self.n_workers == 0 {
+            for idx in 0..n_tasks {
+                f(idx);
+            }
+            return;
+        }
+        unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: *mut u8, idx: usize) {
+            let func = &*(ctx as *const F);
+            func(idx);
+        }
+
+        let n_bg = (n_tasks - 1).min(self.n_workers);
+        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct JoinGuard<'a> {
+            shared: &'a MaskPoolShared,
+            n_bg: usize,
+            finished: bool,
+        }
+        impl JoinGuard<'_> {
+            fn wait_and_clear(&mut self) -> bool {
+                if self.finished {
+                    return false;
+                }
+                let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.completed < self.n_bg {
+                    st = self.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                let panicked = st.panicked;
+                st.job_fn = None;
+                st.job_ctx = ptr::null_mut();
+                st.n_workers_active = 0;
+                self.finished = true;
+                panicked
+            }
+        }
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.wait_and_clear();
+            }
+        }
+
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job_fn = Some(trampoline::<F>);
+            st.job_ctx = (&f as *const F) as *mut u8;
+            st.n_workers_active = n_bg;
+            st.completed = 0;
+            st.panicked = false;
+            st.generation = st.generation.wrapping_add(1);
+            self.shared.work_cv.notify_all();
+        }
+
+        let mut join_guard = JoinGuard {
+            shared: &self.shared,
+            n_bg,
+            finished: false,
+        };
+        f(0);
+        for idx in (n_bg + 1)..n_tasks {
+            f(idx);
+        }
+        if join_guard.wait_and_clear() {
+            panic!("mask worker thread panicked");
+        }
+    }
+}
+
+fn mask_pool() -> &'static MaskWorkerPool {
+    static POOL: OnceLock<MaskWorkerPool> = OnceLock::new();
+    POOL.get_or_init(MaskWorkerPool::new)
+}
+
+/// Runs `f(&mut items[i])` across the caller thread plus up to 3 persistent worker threads
+/// without spawning OS threads or heap-allocating per step.
+pub(crate) fn run_parallel_mut<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], f: F) {
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        f(&mut items[0]);
+        return;
+    }
+    struct SlicePtr<T>(*mut T);
+    impl<T> SlicePtr<T> {
+        #[inline]
+        fn ptr(&self) -> *mut T {
+            self.0
+        }
+    }
+    // SAFETY: `items` is exclusively borrowed for the synchronous duration of `run_indexed`,
+    // `T: Send`, and each task index `i in 0..n` mutates strictly disjoint `&mut items[i]`.
+    unsafe impl<T: Send> Sync for SlicePtr<T> {}
+    let base = SlicePtr(items.as_mut_ptr());
+    let f_ref = &f;
+    mask_pool().run_indexed(n, move |i| {
+        let elem = unsafe { &mut *base.ptr().add(i) };
+        f_ref(elem);
+    });
+}
+
+pub(super) struct BatchSpecMaskCtx {
+    pub(super) decs: [Option<*mut ConstrainedDecoder>; QW_MAX_BATCH],
+    pub(super) n_items: usize,
+}
+
+pub(super) extern "C" fn batch_spec_mask_trampoline(
+    ctx: *mut c_void,
+    n_items: c_int,
+    draft_tokens: *const i32,
+    out_masks_r1: *mut *const u32,
+    out_mask_ids_r1: *mut u64,
+) -> c_int {
+    if ctx.is_null() || out_masks_r1.is_null() || n_items < 0 || (n_items as usize) > QW_MAX_BATCH {
+        return -1;
+    }
+    let cb_ctx = unsafe { &mut *(ctx as *mut BatchSpecMaskCtx) };
+    let n = n_items as usize;
+    if n > cb_ctx.n_items {
+        return -1;
+    }
+    let masks_out = unsafe { std::slice::from_raw_parts_mut(out_masks_r1, n) };
+    let mut local_ids = [0u64; QW_MAX_BATCH];
+    let ids_out = if out_mask_ids_r1.is_null() {
+        &mut local_ids[..n]
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_mask_ids_r1, n) }
+    };
+    for k in 0..n {
+        masks_out[k] = ptr::null();
+        ids_out[k] = 0;
+    }
+    if n == 0 || draft_tokens.is_null() {
+        return 0;
+    }
+    let drafts = unsafe { std::slice::from_raw_parts(draft_tokens, n) };
+
+    #[derive(Clone, Copy)]
+    struct DynWork {
+        idx: usize,
+        dec: *mut ConstrainedDecoder,
+        draft: i32,
+        mask: *const u32,
+        mask_id: u64,
+    }
+    // SAFETY: Each `DynWork` points to a distinct `ConstrainedDecoder` mutably borrowed across
+    // `qw_batch_spec_step_cached`, and `ConstrainedDecoder: Send`.
+    unsafe impl Send for DynWork {}
+
+    let mut dyn_jobs = [DynWork {
+        idx: 0,
+        dec: ptr::null_mut(),
+        draft: -1,
+        mask: ptr::null(),
+        mask_id: 0,
+    }; QW_MAX_BATCH];
+    let mut n_dyn = 0usize;
+
+    for b in 0..n {
+        let dtok = drafts[b];
+        if dtok < 0 {
+            continue;
+        }
+        let Some(dec_ptr) = cb_ctx.decs[b] else {
+            continue;
+        };
+        let dec = unsafe { &mut *dec_ptr };
+        if dec.is_unconstrained() {
+            continue;
+        }
+        if dec.is_in_thinking() && dtok != THINK_END_ID {
+            let mut m = [ptr::null(); 2];
+            let mut ids = [0u64; 2];
+            dec.fill_spec_masks(&[dtok], &mut m, &mut ids);
+            masks_out[b] = m[1];
+            ids_out[b] = ids[1];
+        } else {
+            dyn_jobs[n_dyn] = DynWork {
+                idx: b,
+                dec: dec_ptr,
+                draft: dtok,
+                mask: ptr::null(),
+                mask_id: 0,
+            };
+            n_dyn += 1;
+        }
+    }
+
+    if n_dyn > 0 {
+        run_parallel_mut(&mut dyn_jobs[..n_dyn], |job| {
+            let dec = unsafe { &mut *job.dec };
+            let mut m = [ptr::null(); 2];
+            let mut ids = [0u64; 2];
+            dec.fill_spec_masks(&[job.draft], &mut m, &mut ids);
+            job.mask = m[1];
+            job.mask_id = ids[1];
+        });
+        for job in &dyn_jobs[..n_dyn] {
+            masks_out[job.idx] = job.mask;
+            ids_out[job.idx] = job.mask_id;
+        }
+    }
+    0
 }
 
 #[repr(C)]
@@ -388,5 +705,16 @@ extern "C" {
         mask_ids: *const u64,
         n_items: c_int,
         out_tokens: *mut i32,
+    ) -> c_int;
+    pub(super) fn qw_batch_spec_step_cached(
+        e: *mut QwEngineOpaque,
+        items: *const QwBatchSpecItem,
+        n_items: c_int,
+        stop_ids: *const i32,
+        n_stop_ids: c_int,
+        mask_cb: Option<QwBatchSpecMaskCb>,
+        mask_ctx: *mut c_void,
+        out_tokens: *mut i32,
+        out_counts: *mut c_int,
     ) -> c_int;
 }

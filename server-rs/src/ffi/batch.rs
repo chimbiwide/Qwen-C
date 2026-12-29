@@ -1,21 +1,24 @@
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::raw::{
-    qw_batch_active_count, qw_batch_adopt_active, qw_batch_alloc_seq, qw_batch_can_use_b1_fast,
-    qw_batch_decode_step, qw_batch_decode_step_cached, qw_batch_force_tokens, qw_batch_free_seq,
-    qw_batch_load_radix_prefix, qw_batch_load_slot, qw_batch_max, qw_batch_prefill_chunk,
-    qw_batch_prefill_multimodal_chunk, qw_batch_promote_seq_to_b1_fast, qw_batch_radix_insert,
-    qw_batch_release_to_b1_fast, qw_batch_sample_seq, qw_batch_sample_seq_cached,
-    qw_batch_sample_seq_ext_cached, qw_batch_save_to_slot, qw_batch_seq_pos,
-    qw_batch_seq_reset_presence, qw_batch_seq_rope_delta, qw_radix_match_len, QwBatchStepItem,
-    QwSampling, QwTokenLogprobs, QW_ERR_CANCELLED, QW_MAX_BATCH, QW_MAX_SLOTS, QW_MAX_TOP_LOGPROBS,
+    batch_spec_mask_trampoline, qw_batch_active_count, qw_batch_adopt_active, qw_batch_alloc_seq,
+    qw_batch_can_use_b1_fast, qw_batch_decode_step, qw_batch_decode_step_cached,
+    qw_batch_force_tokens, qw_batch_free_seq, qw_batch_load_radix_prefix, qw_batch_load_slot,
+    qw_batch_max, qw_batch_prefill_chunk, qw_batch_prefill_multimodal_chunk,
+    qw_batch_promote_seq_to_b1_fast, qw_batch_radix_insert, qw_batch_release_to_b1_fast,
+    qw_batch_sample_seq, qw_batch_sample_seq_cached, qw_batch_sample_seq_ext_cached,
+    qw_batch_save_to_slot, qw_batch_seq_pos, qw_batch_seq_reset_presence,
+    qw_batch_seq_rope_delta, qw_batch_spec_step_cached, qw_radix_match_len, run_parallel_mut,
+    BatchSpecMaskCtx, QwBatchSpecItem, QwBatchSpecMaskCb, QwBatchStepItem, QwSampling,
+    QwTokenLogprobs, QW_ERR_CANCELLED, QW_MAX_BATCH, QW_MAX_SLOTS, QW_MAX_TOP_LOGPROBS,
 };
 use super::slots::{choose_best_slot_ex, choose_prefix_load_source, PrefixLoadSource};
 use super::telemetry::EngineTelemetry;
 use super::types::{CachedImageSpan, EngineErr, PreppedImage, SamplingExt};
 use super::QwenEngine;
+use crate::grammar::ConstrainedDecoder;
 
 const MIN_RADIX_SLOT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const RADIX_MIN_TOKENS: i32 = 64;
@@ -563,6 +566,131 @@ impl QwenEngine {
                 "qw_batch_decode_step_cached(B={}) failed",
                 items.len()
             ));
+        }
+        Ok(())
+    }
+
+    /// Rebuilds dirty constrained grammar masks across `constraints` using the persistent 3-worker pool.
+    pub fn warm_batch_masks(constraints: &mut [Option<&mut ConstrainedDecoder>]) {
+        #[derive(Clone, Copy)]
+        struct DecPtr(*mut ConstrainedDecoder);
+        // SAFETY: `jobs[..n_dirty]` comes from distinct `&mut ConstrainedDecoder` refs in `constraints`.
+        unsafe impl Send for DecPtr {}
+        let mut jobs = [DecPtr(ptr::null_mut()); QW_MAX_BATCH];
+        let mut n_dirty = 0usize;
+        for c_opt in constraints.iter_mut() {
+            if let Some(c) = c_opt.as_deref_mut() {
+                if c.needs_mask_rebuild() && n_dirty < QW_MAX_BATCH {
+                    jobs[n_dirty] = DecPtr(c as *mut ConstrainedDecoder);
+                    n_dirty += 1;
+                }
+            }
+        }
+        if n_dirty > 0 {
+            run_parallel_mut(&mut jobs[..n_dirty], |job| {
+                let _ = unsafe { &mut *job.0 }.allowed_mask_with_id();
+            });
+        }
+    }
+
+    /// Runs lossless batched speculative decode (`B=1..4`, `D=1` -> `M <= 8` verify) with
+    /// persistent-pool parallel row-0 warm-up and overlapped row-1 grammar mask callbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_spec_step_cached(
+        &mut self,
+        seq_ids: &[c_int],
+        tokens: &[i32],
+        max_news: &[c_int],
+        samplings: &[QwSampling],
+        constraints: &mut [Option<&mut ConstrainedDecoder>],
+        stop_ids: &[i32],
+        out_tokens: &mut [i32],
+        out_counts: &mut [c_int],
+    ) -> Result<(), String> {
+        let n = seq_ids.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n > QW_MAX_BATCH
+            || tokens.len() != n
+            || max_news.len() != n
+            || samplings.len() != n
+            || constraints.len() != n
+            || out_tokens.len() < n * 2
+            || out_counts.len() < n
+        {
+            return Err(format!("invalid batch_spec_step_cached len={n}"));
+        }
+
+        Self::warm_batch_masks(constraints);
+
+        let zero_item = QwBatchSpecItem {
+            seq_id: 0,
+            token: 0,
+            max_new: 1,
+            sampling: QwSampling {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+                seed: 1,
+            },
+            mask_row0: ptr::null(),
+            mask_id_row0: 0,
+        };
+        let mut items = [zero_item; QW_MAX_BATCH];
+        let mut cb_decs: [Option<*mut ConstrainedDecoder>; QW_MAX_BATCH] = [None; QW_MAX_BATCH];
+        let mut any_constrained = false;
+        for k in 0..n {
+            let (mask_ptr, mask_id, dec_ptr) = match constraints[k].as_deref_mut() {
+                Some(c) if !c.is_unconstrained() => {
+                    any_constrained = true;
+                    let (p, id) = c
+                        .allowed_mask_with_id()
+                        .map_or((ptr::null(), 0), |(m, id)| (m.as_ptr(), id));
+                    (p, id, Some(c as *mut ConstrainedDecoder))
+                }
+                _ => (ptr::null(), 0, None),
+            };
+            cb_decs[k] = dec_ptr;
+            items[k] = QwBatchSpecItem {
+                seq_id: seq_ids[k],
+                token: tokens[k],
+                max_new: max_news[k],
+                sampling: samplings[k],
+                mask_row0: mask_ptr,
+                mask_id_row0: mask_id,
+            };
+        }
+
+        let mut cb_ctx = BatchSpecMaskCtx {
+            decs: cb_decs,
+            n_items: n,
+        };
+        let (mask_cb, mask_ctx) = if any_constrained {
+            (
+                Some(batch_spec_mask_trampoline as QwBatchSpecMaskCb),
+                (&mut cb_ctx as *mut BatchSpecMaskCtx).cast::<c_void>(),
+            )
+        } else {
+            (None, ptr::null_mut())
+        };
+        let rc = unsafe {
+            qw_batch_spec_step_cached(
+                self.ptr,
+                items.as_ptr(),
+                n as c_int,
+                stop_ids.as_ptr(),
+                stop_ids.len() as c_int,
+                mask_cb,
+                mask_ctx,
+                out_tokens.as_mut_ptr(),
+                out_counts.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("qw_batch_spec_step_cached(B={n}) failed"));
         }
         Ok(())
     }
