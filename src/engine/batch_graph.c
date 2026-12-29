@@ -14,6 +14,7 @@ int qw_eng_batch_alloc(qw_engine *e) {
     qw_eng_pool_take(NULL, &bh_bytes, (size_t)QW_MAX_BATCH * 2048u * sizeof(uint16_t));
     qw_eng_pool_take(NULL, &bh_bytes, (size_t)QW_MAX_BATCH * 2048u);
     qw_eng_pool_take(NULL, &bh_bytes, sizeof(qw_batch_step_desc));
+    qw_eng_pool_take(NULL, &bh_bytes, sizeof(qw_batch_spec_desc));
     bh_bytes = qw_eng_align256_sz(bh_bytes);
 
     size_t bd_bytes = 0;
@@ -42,9 +43,10 @@ int qw_eng_batch_alloc(qw_engine *e) {
         return -1;
     }
     size_t bho = 0;
-    e->batch.h_embed   = (uint16_t *)qw_eng_pool_take(e->batch.h_slab, &bho, (size_t)QW_MAX_BATCH * 2048u * sizeof(uint16_t));
-    e->batch.h_ple_fp8 = (uint8_t *)qw_eng_pool_take(e->batch.h_slab, &bho, (size_t)QW_MAX_BATCH * 2048u);
-    e->batch.h_desc    = (qw_batch_step_desc *)qw_eng_pool_take(e->batch.h_slab, &bho, sizeof(qw_batch_step_desc));
+    e->batch.h_embed     = (uint16_t *)qw_eng_pool_take(e->batch.h_slab, &bho, (size_t)QW_MAX_BATCH * 2048u * sizeof(uint16_t));
+    e->batch.h_ple_fp8   = (uint8_t *)qw_eng_pool_take(e->batch.h_slab, &bho, (size_t)QW_MAX_BATCH * 2048u);
+    e->batch.h_desc      = (qw_batch_step_desc *)qw_eng_pool_take(e->batch.h_slab, &bho, sizeof(qw_batch_step_desc));
+    e->batch.h_spec_desc = (qw_batch_spec_desc *)qw_eng_pool_take(e->batch.h_slab, &bho, sizeof(qw_batch_spec_desc));
 
     size_t bdo = 0;
     e->batch.d_embed          = (uint16_t *)qw_eng_pool_take(e->batch.slab, &bdo, (size_t)QW_MAX_BATCH * 2048u * sizeof(uint16_t));
@@ -93,6 +95,11 @@ void qw_eng_batch_free(qw_engine *e) {
     for (int b = 0; b <= QW_MAX_BATCH; b++) {
         if (e->batch.graph_l0[b]) cudaGraphExecDestroy(e->batch.graph_l0[b]);
         if (e->batch.graph_l1_39[b]) cudaGraphExecDestroy(e->batch.graph_l1_39[b]);
+        if (e->batch.mtp_draft_graph[b]) cudaGraphExecDestroy(e->batch.mtp_draft_graph[b]);
+    }
+    for (int m = 0; m <= QW_MTP_MAX_VERIFY; m++) {
+        if (e->batch.spec_graph_l0[m]) cudaGraphExecDestroy(e->batch.spec_graph_l0[m]);
+        if (e->batch.spec_graph_l1_39[m]) cudaGraphExecDestroy(e->batch.spec_graph_l1_39[m]);
     }
     if (e->batch.h_slab) cudaFreeHost(e->batch.h_slab);
     cudaFree(e->batch.slab);

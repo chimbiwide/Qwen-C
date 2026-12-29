@@ -419,6 +419,44 @@ int qw_batch_decode_step_cached(
     int32_t *out_tokens
 );
 
+/* Per-sequence item for batched speculative decode (B=1..4 active sequences, D=1 draft/seq -> M <= 8 verify). */
+typedef struct {
+    int seq_id;                    /* active seq_id in [0 .. QW_MAX_BATCH - 1] */
+    int32_t token;                 /* verified input token to feed at seq's current pos */
+    int max_new;                   /* max tokens to emit for this seq on this step (1 = no draft, >=2 = allow D=1 spec) */
+    qw_sampling sampling;          /* per-seq sampling params */
+    const uint32_t *mask_row0;     /* optional host bitmask at seq's current state (row 0); NULL = unconstrained */
+    uint64_t mask_id_row0;         /* optional cache ID for mask_row0 (0 = uncached) */
+} qw_batch_spec_item;
+
+/* Optional callback invoked on host while GPU verify runs to supply row-1 grammar masks for drafted tokens. */
+typedef int (*qw_batch_spec_mask_cb)(
+    void *ctx,
+    int n_items,
+    const int32_t *draft_tokens,   /* [n_items]: draft token for item b, or -1 if item b did not draft */
+    const uint32_t **out_masks_r1, /* [n_items]: fill with row-1 host bitmask ptr for item b (or NULL) */
+    uint64_t *out_mask_ids_r1      /* [n_items]: fill with row-1 mask cache ID for item b (or 0) */
+);
+
+/*
+ * Lossless Batched Speculative Decode Step for n_items in [1 .. QW_MAX_BATCH]:
+ *   - Drafts up to 1 continuation token per eligible sequence (fast backward suffix prompt-lookup + batched MTP D=1),
+ *   - Verifies all M <= 2*n_items <= 8 tokens in one batched trunk pass,
+ *   - Performs exact greedy or rejection-sampled stochastic verification (with row-0 & row-1 grammar masks + stop_ids),
+ *   - Commits 1 or 2 tokens per sequence and writes emitted tokens into out_tokens[b * 2 + 0 .. out_counts[b] - 1].
+ */
+int qw_batch_spec_step_cached(
+    qw_engine *e,
+    const qw_batch_spec_item *items,
+    int n_items,
+    const int32_t *stop_ids,
+    int n_stop_ids,
+    qw_batch_spec_mask_cb mask_cb,
+    void *mask_ctx,
+    int32_t *out_tokens,
+    int *out_counts
+);
+
 #ifdef __cplusplus
 }
 #endif

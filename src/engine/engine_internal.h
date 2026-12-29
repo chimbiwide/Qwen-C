@@ -102,6 +102,7 @@ typedef struct {
     uint16_t *h_embed;                              /* [QW_MAX_BATCH, 2048] pinned */
     uint8_t *h_ple_fp8;                             /* [QW_MAX_BATCH, 2048] pinned */
     qw_batch_step_desc *h_desc;                     /* [1] pinned */
+    qw_batch_spec_desc *h_spec_desc;                /* [1] pinned host (0 extra VRAM) */
     uint16_t *d_embed;                              /* [QW_MAX_BATCH, 2048] device */
     qw_batch_step_desc *d_desc;                     /* [1] device */
     uint16_t *d_prev_res_hc;                        /* [QW_MAX_BATCH, 8192] device */
@@ -110,6 +111,9 @@ typedef struct {
     float *extra_seq_logits;                        /* [QW_MAX_BATCH - 1, vocab_size] for seq[1..3].logits */
     cudaGraphExec_t graph_l0[QW_MAX_BATCH + 1];     /* split L0 graphs overlapped with host PLE gather */
     cudaGraphExec_t graph_l1_39[QW_MAX_BATCH + 1];  /* split L1..39 + MTP KV graphs */
+    cudaGraphExec_t mtp_draft_graph[QW_MAX_BATCH + 1];          /* batched MTP D=1 draft graphs (B=1..4) */
+    cudaGraphExec_t spec_graph_l0[QW_MTP_MAX_VERIFY + 1];       /* split L0 batched spec verify graphs (M=1..8) */
+    cudaGraphExec_t spec_graph_l1_39[QW_MTP_MAX_VERIFY + 1];    /* split L1..39 batched spec verify graphs (M=1..8) */
 } qw_batch_state;
 
 typedef struct {
@@ -395,6 +399,49 @@ QW_INTERNAL int qw_eng_batch_alloc(qw_engine *e);
 QW_INTERNAL void qw_eng_batch_free(qw_engine *e);
 QW_INTERNAL int qw_eng_batch_collect_pinned_blks(const qw_engine *e, int exclude_seq, int32_t *out_blks, int max_out);
 QW_INTERNAL int qw_eng_capture_batch_decode_graph(qw_engine *e, int B);
+
+/* batch_spec_graph.c */
+QW_INTERNAL qw_batch_spec_desc *qw_eng_batch_spec_desc_dev(qw_engine *e);
+QW_INTERNAL uint16_t *qw_eng_batch_spec_qsa_tail_bak_dev(qw_engine *e);
+QW_INTERNAL int32_t *qw_eng_batch_spec_qsa_tp3_bak_dev(qw_engine *e);
+QW_INTERNAL float *qw_eng_batch_spec_q_probs_dev(qw_engine *e, int item_b);
+QW_INTERNAL int qw_eng_capture_batch_mtp_draft_graph(qw_engine *e, int B_d);
+QW_INTERNAL int qw_eng_capture_batch_spec_verify_graph(qw_engine *e, int M);
+QW_INTERNAL int qw_eng_batch_spec_mtp_advance_kv(
+    qw_engine *e,
+    const qw_batch_spec_item *items,
+    int n_items,
+    const int *did_mtp_draft,
+    const int *n_committed,
+    const int32_t *draft,
+    const int *seq_m0,
+    cudaStream_t st
+);
+
+/* batch_spec_verify.c */
+QW_INTERNAL int qw_eng_batch_spec_verify_phase_c(
+    qw_engine *e,
+    const qw_batch_spec_item *items,
+    int n_items,
+    const int *is_greedy,
+    const int *use_pres,
+    const int *has_draft,
+    const int *pruned_stoch_draft,
+    const int32_t *draft,
+    const float *draft_q_prob,
+    const int *draft_is_onehot,
+    const int *seq_m0,
+    int M,
+    const int32_t *stop_ids,
+    int n_stop_ids,
+    qw_batch_spec_mask_cb mask_cb,
+    void *mask_ctx,
+    int32_t *out_tokens,
+    int *out_counts,
+    int *n_committed,
+    int *accepted,
+    cudaStream_t st
+);
 
 /* slots.c */
 QW_INTERNAL void qw_eng_ensure_active_slot_unoccupied(qw_engine *e);

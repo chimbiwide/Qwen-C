@@ -55,11 +55,23 @@ int qw_set_mtp_shortlist(qw_engine *e, int v_short) {
     if (!e->mtp.enabled) return 0;
     int new_v = (v_short > 0 && v_short < e->mtp.shortlist_tail_start) ? v_short : 0;
     if (new_v != e->mtp.shortlist_v) {
-        if (e->mtp.mtp_draft_graph) {
+        int any_graph = (e->mtp.mtp_draft_graph != NULL);
+        for (int b = 1; b <= QW_MAX_BATCH; b++) {
+            if (e->batch.mtp_draft_graph[b] != NULL) any_graph = 1;
+        }
+        if (any_graph) {
             if (cudaStreamSynchronize(e->stream) != cudaSuccess) return -1;
             e->h2d_pending = 0;
-            cudaGraphExecDestroy(e->mtp.mtp_draft_graph);
-            e->mtp.mtp_draft_graph = NULL;
+            if (e->mtp.mtp_draft_graph) {
+                cudaGraphExecDestroy(e->mtp.mtp_draft_graph);
+                e->mtp.mtp_draft_graph = NULL;
+            }
+            for (int b = 1; b <= QW_MAX_BATCH; b++) {
+                if (e->batch.mtp_draft_graph[b]) {
+                    cudaGraphExecDestroy(e->batch.mtp_draft_graph[b]);
+                    e->batch.mtp_draft_graph[b] = NULL;
+                }
+            }
         }
         e->mtp.shortlist_v = new_v;
     }
