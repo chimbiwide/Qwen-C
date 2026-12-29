@@ -12,6 +12,49 @@ use super::QwenEngine;
 /// Minimum LCP (beyond the ~15-token synthetic effort header) to count as a true session hit.
 const MIN_SESSION_HIT_TOKENS: usize = 24;
 
+/// Minimum extra prefix tokens a GPU Radix entry must provide over the best parked slot for
+/// `SchedMode::Idle` single requests to warm-start from the GPU Radix Cache.
+pub(crate) const B1_RADIX_MIN_ADVANTAGE: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixLoadSource {
+    Radix(usize),
+    Slot(usize),
+    Fresh,
+}
+
+/// Pure-CPU prefix-source decision for `batch_choose_slot_and_load`: prefers zero-copy GPU Radix
+/// whenever `is_text_only && radix_avail > 0 && radix_avail >= slot_lcp` (including ties), avoiding
+/// redundant Radix restore + free + host-slot reload when a parked slot is strictly deeper.
+#[inline]
+pub(crate) fn choose_prefix_load_source(
+    is_text_only: bool,
+    radix_avail: usize,
+    slot_lcp: usize,
+) -> PrefixLoadSource {
+    if is_text_only && radix_avail > 0 && radix_avail >= slot_lcp {
+        PrefixLoadSource::Radix(radix_avail)
+    } else if slot_lcp > 0 {
+        PrefixLoadSource::Slot(slot_lcp)
+    } else {
+        PrefixLoadSource::Fresh
+    }
+}
+
+/// Returns `true` when an idle `B=1` text-only request should warm-start from the GPU Radix Cache
+/// because a prior batched turn skipped host slot-save and Radix beats all parked slots by `>= 64` tokens.
+#[inline]
+pub(crate) fn should_use_b1_radix_prefix(
+    is_text_only: bool,
+    batch_supported: bool,
+    radix_avail: usize,
+    best_slot_lcp: usize,
+) -> bool {
+    is_text_only
+        && batch_supported
+        && radix_avail >= best_slot_lcp.saturating_add(B1_RADIX_MIN_ADVANTAGE)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SlotCandidate {
     pub pos: usize,

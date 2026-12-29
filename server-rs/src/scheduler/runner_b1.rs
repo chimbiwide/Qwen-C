@@ -109,7 +109,16 @@ pub(super) fn start_single_request(
     };
     let prefill_s = t_prefill.elapsed().as_secs_f64();
 
-    if let Err(e) = eng.reset_presence() {
+    let in_batch_seq0 = eng.batch_seq_is_active(0);
+    let pres_res = if in_batch_seq0 {
+        eng.batch_seq_reset_presence(0)
+    } else {
+        eng.reset_presence()
+    };
+    if let Err(e) = pres_res {
+        if in_batch_seq0 {
+            let _ = eng.batch_free_seq(0);
+        }
         state.mem_snap.update_from_engine(eng, &state.telemetry);
         state
             .telemetry
@@ -146,7 +155,7 @@ pub(super) fn start_single_request(
     req.prefill_s = prefill_s;
 
     if req.is_cancelled() {
-        finish_single_request(eng, state, *req);
+        finish_single_radix_or_b1(eng, state, *req, in_batch_seq0, false);
         return None;
     }
 
@@ -163,48 +172,87 @@ pub(super) fn start_single_request(
     let sample_res = if need_ext {
         let ext = req.sampling_ext.clone();
         let mask = req.allowed_mask_with_id();
-        eng.sample_ext_cached(&sampling, Some(&ext), mask, top_lp)
+        if in_batch_seq0 {
+            eng.batch_sample_seq_ext_cached(0, &sampling, Some(&ext), mask, top_lp)
+        } else {
+            eng.sample_ext_cached(&sampling, Some(&ext), mask, top_lp)
+        }
     } else {
         let mask = req.allowed_mask_with_id();
-        eng.sample_masked_cached(&sampling, mask).map(|t| (t, None))
+        if in_batch_seq0 {
+            eng.batch_sample_seq_cached(0, &sampling, mask)
+                .map(|t| (t, None))
+        } else {
+            eng.sample_masked_cached(&sampling, mask).map(|t| (t, None))
+        }
     };
     match sample_res {
         Ok((tok_0, lp_0)) => {
             req.t_first_tok = Some(Instant::now());
             if is_stop_tok(tok_0) {
                 req.finish_reason = "stop";
-                finish_single_request(eng, state, *req);
+                finish_single_radix_or_b1(eng, state, *req, in_batch_seq0, true);
                 return None;
             }
             req.process_token_with_lp(tok_0, lp_0, state, false);
             if req.is_stopped_after_token() {
-                finish_single_request(eng, state, *req);
+                finish_single_radix_or_b1(eng, state, *req, in_batch_seq0, true);
                 return None;
             }
             req.phase = ReqPhase::Decoding { pending_tok: tok_0 };
             Some(req)
         }
         Err(e) => {
-            let _ = eng.truncate(0);
+            if !in_batch_seq0 {
+                let _ = eng.truncate(0);
+            }
             req.error = Some(e);
-            finish_single_request(eng, state, *req);
+            finish_single_radix_or_b1(eng, state, *req, in_batch_seq0, false);
             None
         }
     }
 }
 
-pub(super) fn finish_single_request(eng: &mut QwenEngine, state: &AppState, req: ActiveReq) {
+fn finish_single_radix_or_b1(
+    eng: &mut QwenEngine,
+    state: &AppState,
+    req: ActiveReq,
+    in_batch_seq0: bool,
+    save_state: bool,
+) {
+    if !in_batch_seq0 {
+        finish_single_request(eng, state, req);
+        return;
+    }
+    let seq_pos = eng.batch_seq_pos(0);
+    if save_state && req.error.is_none() && seq_pos > 0 {
+        if req.n_images == 0 {
+            let _ = eng.batch_radix_insert(0);
+        }
+        let _ = eng.batch_save_to_slot(0, req.slot_id, &state.telemetry);
+    }
+    if eng.batch_seq_is_active(0) {
+        let _ = eng.batch_free_seq(0);
+    }
+    finish_single_request_at(eng, state, req, seq_pos);
+}
+
+fn finish_single_request_at(eng: &mut QwenEngine, state: &AppState, req: ActiveReq, pos: i32) {
     let t_decode_end = Instant::now();
     let spec_after = eng.spec_stats();
     state.telemetry.store_spec_stats(&spec_after);
     let n_slots = eng.slot_count();
-    let pos = eng.pos();
     state
         .telemetry
         .active_batch_size
         .store(0, Ordering::Relaxed);
     let mem_info = state.mem_snap.update_from_engine(eng, &state.telemetry);
     req.finalize_and_log(state, mem_info, spec_after, n_slots, pos, t_decode_end);
+}
+
+pub(super) fn finish_single_request(eng: &mut QwenEngine, state: &AppState, req: ActiveReq) {
+    let pos = eng.pos();
+    finish_single_request_at(eng, state, req, pos);
 }
 
 /// Runs ONE step of `SchedMode::Single` (B=1 MTP + prompt-lookup + constrained decoding).
@@ -218,6 +266,17 @@ pub(super) fn step_single_mode(
     max_batch_eff: usize,
     mut req: Box<ActiveReq>,
 ) -> Option<SchedMode> {
+    if eng.batch_seq_is_active(req.seq_id) {
+        if drain_incoming(rx, waiting, pending_clears, eng, state) {
+            let seq_pos = eng.batch_seq_pos(req.seq_id);
+            let _ = eng.batch_free_seq(req.seq_id);
+            req.disconnected = true;
+            finish_single_request_at(eng, state, *req, seq_pos);
+            return None;
+        }
+        return Some(SchedMode::Batched(vec![req]));
+    }
+
     if drain_incoming(rx, waiting, pending_clears, eng, state) {
         req.disconnected = true;
         finish_single_request(eng, state, *req);

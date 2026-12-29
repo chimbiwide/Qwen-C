@@ -6,21 +6,58 @@ use super::raw::{
     qw_batch_active_count, qw_batch_adopt_active, qw_batch_alloc_seq, qw_batch_can_use_b1_fast,
     qw_batch_decode_step, qw_batch_decode_step_cached, qw_batch_force_tokens, qw_batch_free_seq,
     qw_batch_load_radix_prefix, qw_batch_load_slot, qw_batch_max, qw_batch_prefill_chunk,
-    qw_batch_prefill_multimodal_chunk, qw_batch_promote_seq_to_b1_fast,
+    qw_batch_prefill_multimodal_chunk, qw_batch_promote_seq_to_b1_fast, qw_batch_radix_insert,
     qw_batch_release_to_b1_fast, qw_batch_sample_seq, qw_batch_sample_seq_cached,
     qw_batch_sample_seq_ext_cached, qw_batch_save_to_slot, qw_batch_seq_pos,
-    qw_batch_seq_reset_presence, qw_batch_seq_rope_delta, QwBatchStepItem, QwSampling,
-    QwTokenLogprobs, QW_ERR_CANCELLED, QW_MAX_BATCH, QW_MAX_SLOTS, QW_MAX_TOP_LOGPROBS,
+    qw_batch_seq_reset_presence, qw_batch_seq_rope_delta, qw_radix_match_len, QwBatchStepItem,
+    QwSampling, QwTokenLogprobs, QW_ERR_CANCELLED, QW_MAX_BATCH, QW_MAX_SLOTS, QW_MAX_TOP_LOGPROBS,
 };
-use super::slots::choose_best_slot_ex;
+use super::slots::{choose_best_slot_ex, choose_prefix_load_source, PrefixLoadSource};
 use super::telemetry::EngineTelemetry;
 use super::types::{CachedImageSpan, EngineErr, PreppedImage, SamplingExt};
 use super::QwenEngine;
+
+const MIN_RADIX_SLOT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const RADIX_MIN_TOKENS: i32 = 64;
 
 impl QwenEngine {
     #[inline]
     pub fn batch_max(&self) -> usize {
         unsafe { qw_batch_max(self.ptr) }.clamp(1, QW_MAX_BATCH as c_int) as usize
+    }
+
+    /// Pure-CPU lookup of the deepest valid cached Radix prefix length `<= tokens.len()` (0 GPU sync).
+    #[inline]
+    pub fn radix_match_len(&self, tokens: &[i32]) -> usize {
+        if tokens.is_empty() {
+            return 0;
+        }
+        let Ok(n) = c_int::try_from(tokens.len()) else {
+            return 0;
+        };
+        unsafe { qw_radix_match_len(self.ptr, tokens.as_ptr(), n) }.max(0) as usize
+    }
+
+    /// Retains an active batch `seq_id`'s current prefix + recurrent checkpoint in the CoW Radix Cache.
+    /// Returns `Ok(true)` if Radix retained the full sequence, `Ok(false)` if skipped (e.g. `< 64`
+    /// tokens, non-zero M-RoPE delta, BF16 KV, or RAM budget below threshold), or `Err` on failure.
+    pub fn batch_radix_insert(&mut self, seq_id: c_int) -> Result<bool, String> {
+        let pos = self.batch_seq_pos(seq_id);
+        let rope_delta = self.batch_seq_rope_delta(seq_id);
+        let rc = unsafe { qw_batch_radix_insert(self.ptr, seq_id) };
+        if rc != 0 {
+            return Err(format!("qw_batch_radix_insert(seq={seq_id}) failed"));
+        }
+        if pos < RADIX_MIN_TOKENS || rope_delta != 0 {
+            return Ok(false);
+        }
+        let (_, budget) = self.slot_ram_info();
+        if budget < MIN_RADIX_SLOT_BUDGET_BYTES {
+            return Ok(false);
+        }
+        let stats = self.radix_stats();
+        let need_blocks = (pos + 3) / 4;
+        Ok(stats.nodes > 0 && stats.cached_blocks >= need_blocks)
     }
 
     pub fn batch_load_radix_prefix(
@@ -184,26 +221,25 @@ impl QwenEngine {
         self.slot_clock += 1;
         self.slot_stamp[chosen_slot] = self.slot_clock;
 
-        // SGLang-inspired CoW Radix Prefix Cache: for text-only prompts, attempt zero-copy GPU
-        // physical-block sharing first! Only fall back to host-slot restore when a parked slot
-        // holds a strictly deeper prefix than the GPU radix tree.
-        let mut radix_pos = 0usize;
-        if images_meta.is_empty() {
-            radix_pos = self
+        // Pure-CPU radix prefix check BEFORE touching GPU state: eliminates double-restore
+        // (63 MB GDN H2D + free + 63 MB memset + 1.8 GB slot reload) when a parked slot is deeper!
+        let radix_avail = if images_meta.is_empty() {
+            self.radix_match_len(prompt_tokens)
+        } else {
+            0
+        };
+        if let PrefixLoadSource::Radix(_) =
+            choose_prefix_load_source(images_meta.is_empty(), radix_avail, slot_lcp)
+        {
+            let radix_pos = self
                 .batch_load_radix_prefix(*seq_id, prompt_tokens)
                 .unwrap_or(0);
-            if radix_pos > 0 && radix_pos >= slot_lcp {
+            if radix_pos > 0 {
                 if (*seq_id as usize) < QW_MAX_BATCH {
                     self.seq_cached_images[*seq_id as usize].clear();
                 }
                 tel.store_radix_stats(&self.radix_stats());
                 return Ok((chosen_slot, radix_pos));
-            }
-            if radix_pos > 0 && slot_lcp > radix_pos {
-                // Free the shallower radix-loaded seq and re-allocate a clean empty seq for the deeper slot.
-                self.batch_free_seq(*seq_id)?;
-                *seq_id = self.batch_alloc_seq()?;
-                radix_pos = 0;
             }
         }
 
@@ -222,7 +258,7 @@ impl QwenEngine {
             }
             r as usize
         } else {
-            radix_pos
+            0
         };
 
         if (*seq_id as usize) < QW_MAX_BATCH {

@@ -181,6 +181,12 @@ extern "C" {
         out_hit_tokens: *mut u64,
     ) -> c_int;
     pub(super) fn qw_radix_clear(e: *mut QwEngineOpaque) -> c_int;
+    pub(super) fn qw_radix_match_len(
+        e: *const QwEngineOpaque,
+        tokens: *const i32,
+        n: c_int,
+    ) -> c_int;
+    pub(super) fn qw_batch_radix_insert(e: *mut QwEngineOpaque, seq_id: c_int) -> c_int;
     pub(super) fn qw_batch_load_radix_prefix(
         e: *mut QwEngineOpaque,
         seq_id: c_int,
