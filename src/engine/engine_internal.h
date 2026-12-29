@@ -22,7 +22,7 @@
 
 #define QW_DEFAULT_SLOT_RAM_BYTES ((size_t)16ULL << 30)
 #define QW_MTP_MAX_SELF_DRAFT 3
-#define QW_RADIX_MAX_NODES 64
+#define QW_RADIX_MAX_NODES 128
 #define QW_RADIX_POOL_CAP (QW_RADIX_MAX_NODES + 1)
 #define QW_RADIX_MIN_TOKENS 16
 
@@ -407,6 +407,7 @@ QW_INTERNAL int qw_eng_radix_count_free_nodes(const qw_radix_cache *rc);
 QW_INTERNAL void qw_eng_radix_attach_child(qw_radix_cache *rc, int parent_idx, int child_idx);
 QW_INTERNAL void qw_eng_radix_detach_child(qw_radix_cache *rc, int parent_idx, int child_idx);
 QW_INTERNAL void qw_eng_radix_touch_path(qw_radix_cache *rc, int idx);
+QW_INTERNAL void qw_eng_radix_compress_ancestor(qw_engine *e, int idx);
 QW_INTERNAL void qw_eng_radix_evict_subtree(qw_engine *e, int idx);
 QW_INTERNAL int qw_eng_radix_evict_lru_leaf_ex(qw_engine *e, int require_free_phys, int protect_node);
 QW_INTERNAL int qw_eng_radix_evict_cb(void *ctx);

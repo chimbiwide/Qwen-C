@@ -254,6 +254,10 @@ int qw_radix_stats(
     uint64_t *out_hit_tokens
 );
 int qw_radix_clear(qw_engine *e);
+/* Pure-CPU lookup of deepest valid cached radix prefix length <= n matching tokens[0..n-1] (0 if none). */
+int qw_radix_match_len(const qw_engine *e, const int32_t *tokens, int n);
+/* Retain an active batch seq_id's current prefix + recurrent checkpoint in the CoW Radix Cache. */
+int qw_batch_radix_insert(qw_engine *e, int seq_id);
 /* Zero-copy fork deepest cached radix prefix matching tokens[0..n-1] into empty batch seq_id. Returns match_pos >= 0 or -1. */
 int qw_batch_load_radix_prefix(qw_engine *e, int seq_id, const int32_t *tokens, int n);
 /* Query physical KV block mapped at logical block lb for batch seq_id (-1 if unmapped). */

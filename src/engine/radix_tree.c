@@ -107,7 +107,7 @@ static int radix_free_leaf_node(qw_engine *e, int idx) {
     return parent;
 }
 
-static void radix_compress_ancestor(qw_engine *e, int idx) {
+void qw_eng_radix_compress_ancestor(qw_engine *e, int idx) {
     qw_radix_cache *rc = &e->radix;
     while (idx > 0 && idx < QW_RADIX_POOL_CAP) {
         qw_radix_node *nd = &rc->nodes[idx];
@@ -176,7 +176,7 @@ void qw_eng_radix_evict_subtree(qw_engine *e, int idx) {
         qw_eng_radix_evict_subtree(e, ch);
     }
     int parent = radix_free_leaf_node(e, idx);
-    radix_compress_ancestor(e, parent);
+    qw_eng_radix_compress_ancestor(e, parent);
 }
 
 static int radix_node_has_freeable_phys(const qw_kv_tiered *kv, const qw_radix_node *nd) {
@@ -235,7 +235,7 @@ int qw_eng_radix_evict_lru_leaf_ex(qw_engine *e, int require_free_phys, int prot
     }
     if (victim < 0) return 0;
     int parent = radix_free_leaf_node(e, victim);
-    radix_compress_ancestor(e, parent);
+    qw_eng_radix_compress_ancestor(e, parent);
     return 1;
 }
 
@@ -358,7 +358,7 @@ void qw_eng_radix_prepare_b1_write(qw_engine *e, int lo_lb, int hi_lb) {
             if (nd->tail_pb >= 0 && radix_b1_pb_conflicts(kv, nd->tail_pb, lo_lb, hi_lb)) {
                 if (nd->n_children == 0) {
                     int p = radix_free_leaf_node(e, i);
-                    radix_compress_ancestor(e, p);
+                    qw_eng_radix_compress_ancestor(e, p);
                 } else {
                     qw_kv_paged_release_radix(&e->kv_i8, nd->tail_pb);
                     nd->tail_pb = -1;
@@ -371,7 +371,7 @@ void qw_eng_radix_prepare_b1_write(qw_engine *e, int lo_lb, int hi_lb) {
                         else e->radix.ram_bytes = 0;
                         nd->ram_bytes = qw_eng_radix_node_calc_ram(nd);
                     }
-                    radix_compress_ancestor(e, i);
+                    qw_eng_radix_compress_ancestor(e, i);
                 }
                 changed = 1;
                 break;

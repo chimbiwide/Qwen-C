@@ -77,6 +77,7 @@ int qw_eng_radix_insert_seq(qw_engine *e, int seq_id, int is_batch) {
 
     /* Quick read-only dedupe check before any LRU eviction. */
     qw_radix_cache *rc = &e->radix;
+    int protect_node = -1;
     {
         int cur = 0;
         while (cur >= 0) {
@@ -115,6 +116,7 @@ int qw_eng_radix_insert_seq(qw_engine *e, int seq_id, int is_batch) {
                 break;
             }
         }
+        if (cur > 0) protect_node = cur;
     }
 
     if (!is_batch || seq_id == 0) {
@@ -123,9 +125,15 @@ int qw_eng_radix_insert_seq(qw_engine *e, int seq_id, int is_batch) {
 
     /* Pre-evict LRU leaves BEFORE walking so tree topology stays stable during walk + insert/split. */
     while (qw_eng_radix_count_free_nodes(rc) < 2) {
-        if (!qw_eng_radix_evict_lru_leaf_ex(e, 0, -1)) return 0;
+        if (!qw_eng_radix_evict_lru_leaf_ex(e, 0, protect_node) &&
+            (protect_node < 0 || !qw_eng_radix_evict_lru_leaf_ex(e, 0, -1))) {
+            return 0;
+        }
     }
-    qw_eng_radix_enforce_ram_budget(e, snap_est, -1);
+    qw_eng_radix_enforce_ram_budget(e, snap_est, protect_node);
+    if (rc->ram_bytes + snap_est > radix_budget && protect_node >= 0) {
+        qw_eng_radix_enforce_ram_budget(e, snap_est, -1);
+    }
     if (rc->ram_bytes + snap_est > radix_budget) return 0;
 
     /* Walk compressed radix tree to find insertion point (exact node, split point, or child attach). */
@@ -312,6 +320,8 @@ int qw_eng_radix_insert_seq(qw_engine *e, int seq_id, int is_batch) {
         tail_pb = bt[n_full];
     }
 
+    int cur_was_leaf = (cur > 0 && rc->nodes[cur].first_child < 0 && rc->nodes[cur].n_children == 0);
+
     lnd->in_use = 1;
     lnd->depth = pos;
     lnd->edge_len = edge_len;
@@ -327,8 +337,102 @@ int qw_eng_radix_insert_seq(qw_engine *e, int seq_id, int is_batch) {
     rc->n_nodes++;
     rc->cached_blocks += l_nfull + (tail_pb >= 0 ? 1 : 0);
     rc->ram_bytes += lnd->ram_bytes;
+
+    /*
+     * Multi-turn checkpoint compaction: when extending an unshared leaf `cur` by < 2048 tokens
+     * and an ancestor checkpoint already exists within 4096 tokens, drop `cur`'s intermediate
+     * 63 MiB GDN/PLE state + partial tail block and compress `cur` into `l_idx` (preserving all
+     * edge tokens & full physical KV blocks while preventing 100-turn RAM blowup!).
+     */
+    if (cur_was_leaf && rc->nodes[cur].has_state && (pos - cur_depth) < 2048) {
+        int last_ckpt = -1;
+        int anc = rc->nodes[cur].parent;
+        while (anc > 0) {
+            if (rc->nodes[anc].has_state) {
+                last_ckpt = rc->nodes[anc].depth;
+                break;
+            }
+            anc = rc->nodes[anc].parent;
+        }
+        if (last_ckpt >= 0 && (cur_depth - last_ckpt) < 4096) {
+            qw_radix_node *cnd_p = &rc->nodes[cur];
+            size_t old_p_ram = cnd_p->ram_bytes;
+            if (cnd_p->tail_pb >= 0) {
+                qw_kv_paged_release_radix(&e->kv_i8, cnd_p->tail_pb);
+                cnd_p->tail_pb = -1;
+                if (rc->cached_blocks > 0) rc->cached_blocks--;
+            }
+            qw_snapshot_item_free(&cnd_p->state);
+            cnd_p->has_state = 0;
+            cnd_p->ram_bytes = qw_eng_radix_node_calc_ram(cnd_p);
+            rc->ram_bytes = (rc->ram_bytes >= old_p_ram)
+                ? (rc->ram_bytes - old_p_ram + cnd_p->ram_bytes) : cnd_p->ram_bytes;
+            qw_eng_radix_compress_ancestor(e, cur);
+        }
+    }
+
     qw_eng_radix_touch_path(rc, l_idx);
     return 0;
+}
+
+static int radix_find_best_node(const qw_engine *e, const int32_t *tokens, int n, int *out_best_depth) {
+    if (out_best_depth) *out_best_depth = 0;
+    if (!e || n <= 0 || !tokens || e->opt.kv_dtype != QW_KV_INT8 || e->radix.n_nodes <= 0) {
+        return -1;
+    }
+    const qw_radix_cache *rc = &e->radix;
+    int cur = 0;
+    int best_node = -1;
+    int best_depth = 0;
+    while (cur >= 0) {
+        int cur_depth = rc->nodes[cur].depth;
+        if (cur_depth >= n) break;
+        int matched_child = -1;
+        int ch = rc->nodes[cur].first_child;
+        while (ch >= 0) {
+            const qw_radix_node *cnd = &rc->nodes[ch];
+            if (cnd->edge_len > 0 && cnd->edge_tokens[0] == tokens[cur_depth]) {
+                matched_child = ch;
+                break;
+            }
+            ch = cnd->next_sibling;
+        }
+        if (matched_child < 0) break;
+        const qw_radix_node *cnd = &rc->nodes[matched_child];
+        if (n - cur_depth < cnd->edge_len) break;
+        int ok = 1;
+        for (int k = 0; k < cnd->edge_len; k++) {
+            if (cnd->edge_tokens[k] != tokens[cur_depth + k]) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) break;
+        cur = matched_child;
+        if (cnd->has_state &&
+            cnd->depth <= e->max_context &&
+            (!e->mtp.enabled || cnd->state.has_mtp) &&
+            (cnd->depth < n || cnd->state.has_final_hidden) &&
+            ((cnd->depth % QW_KV_BLOCK_TOKENS == 0) || cnd->tail_pb >= 0)) {
+            best_node = cur;
+            best_depth = cnd->depth;
+        }
+    }
+    if (out_best_depth) *out_best_depth = best_depth;
+    return best_node;
+}
+
+int qw_radix_match_len(const qw_engine *e, const int32_t *tokens, int n) {
+    int best_depth = 0;
+    (void)radix_find_best_node(e, tokens, n, &best_depth);
+    return best_depth;
+}
+
+int qw_batch_radix_insert(qw_engine *e, int seq_id) {
+    if (!e || seq_id < 0 || seq_id >= e->max_batch || !e->seq[seq_id].active) {
+        return -1;
+    }
+    return qw_eng_radix_insert_seq(e, seq_id, 1);
 }
 
 int qw_radix_stats(
@@ -369,44 +473,8 @@ int qw_batch_load_radix_prefix(qw_engine *e, int seq_id, const int32_t *tokens, 
 
     /* Walk radix tree to find deepest valid checkpoint matching tokens[0..n-1]. */
     qw_radix_cache *rc = &e->radix;
-    int cur = 0;
-    int best_node = -1;
     int best_depth = 0;
-    while (cur >= 0) {
-        int cur_depth = rc->nodes[cur].depth;
-        if (cur_depth >= n) break;
-        int matched_child = -1;
-        int ch = rc->nodes[cur].first_child;
-        while (ch >= 0) {
-            const qw_radix_node *cnd = &rc->nodes[ch];
-            if (cnd->edge_len > 0 && cnd->edge_tokens[0] == tokens[cur_depth]) {
-                matched_child = ch;
-                break;
-            }
-            ch = cnd->next_sibling;
-        }
-        if (matched_child < 0) break;
-        const qw_radix_node *cnd = &rc->nodes[matched_child];
-        if (n - cur_depth < cnd->edge_len) break;
-        int ok = 1;
-        for (int k = 0; k < cnd->edge_len; k++) {
-            if (cnd->edge_tokens[k] != tokens[cur_depth + k]) {
-                ok = 0;
-                break;
-            }
-        }
-        if (!ok) break;
-        cur = matched_child;
-        if (cnd->has_state &&
-            cnd->depth <= e->max_context &&
-            (!e->mtp.enabled || cnd->state.has_mtp) &&
-            (cnd->depth < n || cnd->state.has_final_hidden) &&
-            ((cnd->depth % QW_KV_BLOCK_TOKENS == 0) || cnd->tail_pb >= 0)) {
-            best_node = cur;
-            best_depth = cnd->depth;
-        }
-    }
-
+    int best_node = radix_find_best_node(e, tokens, n, &best_depth);
     if (best_node < 0 || best_depth <= 0) return 0;
 
     int match_pos = best_depth;

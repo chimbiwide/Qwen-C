@@ -392,11 +392,40 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
     }
 
     int new_pos = in_s->pos;
+    int new_mtp = (e->mtp.enabled && new_pos > 0) ? (new_pos - 1) : 0;
+    int n_blks = (new_pos + QW_KV_BLOCK_TOKENS - 1) / QW_KV_BLOCK_TOKENS;
     int has_fh = 0;
     int has_mtp = 0;
-    (void)qw_radix_clear(e);
-    if (qw_kv_snapshot_restore(
-            &e->kv_i8, &in_s->kv_snap, e->snapshots.stage, stage_bytes, e->stream) != 0 ||
+    int used_paged = 0;
+
+    if (e->radix.n_nodes > 0) {
+        if (cur_pos > 0) {
+            int old_blks = (cur_pos + QW_KV_BLOCK_TOKENS - 1) / QW_KV_BLOCK_TOKENS;
+            qw_kv_paged_free_seq_blocks(&e->kv_i8, 0, old_blks);
+            qw_eng_store_pos(e, 0);
+        }
+        qw_eng_radix_prepare_b1_write(e, 0, n_blks);
+    }
+
+    int kv_rc = -1;
+    if (e->radix.n_nodes > 0 && e->snapshots.stage != NULL && stage_bytes >= sizeof(qw_kv_block_i8) &&
+        e->sc.branch_pool != NULL && e->sc.branch_pool_bytes >= sizeof(qw_kv_block_i8)) {
+        if (qw_kv_tiered_reset_scratch(&e->kv_i8, e->stream) == 0) {
+            e->kv_i8.next_evict_slot = 0;
+            kv_rc = qw_kv_snapshot_restore_paged(
+                &e->kv_i8, &in_s->kv_snap, new_pos, new_mtp,
+                0, 1, NULL, 0, e->seq[0].qsa_tail,
+                e->snapshots.stage, stage_bytes,
+                e->sc.branch_pool, e->sc.branch_pool_bytes, e->stream);
+            if (kv_rc == 0) used_paged = 1;
+        }
+    } else {
+        if (e->radix.n_nodes > 0) (void)qw_radix_clear(e);
+        kv_rc = qw_kv_snapshot_restore(
+            &e->kv_i8, &in_s->kv_snap, e->snapshots.stage, stage_bytes, e->stream);
+    }
+
+    if (kv_rc != 0 ||
         qw_snapshot_item_restore_mrope(
             &in_s->active_state, e->snapshots.stage,
             &e->rope_delta, e->d_qsa_tail_pos3d, &e->ple_host_state,
@@ -405,6 +434,7 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
             e->mtp.enabled ? e->kv_i8.tail_buf[QW_NUM_QSA_LAYERS] : NULL,
             &has_mtp,
             e->ple_conv_state, e->gdn_states, e->gdn_conv_states, e->qsa_tail, e->stream) != 0) {
+        if (used_paged) qw_kv_paged_free_seq_blocks(&e->kv_i8, 0, n_blks);
         parked_slot_clear(in_s, 1);
         (void)qw_engine_reset(e);
         e->active_slot = slot_id;
@@ -416,6 +446,7 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
     if (cudaMemcpyAsync(e->d_rope_delta, e->h_rope_delta, sizeof(int),
                         cudaMemcpyHostToDevice, e->stream) != cudaSuccess ||
         qw_reset_presence(e) != 0) {
+        if (used_paged) qw_kv_paged_free_seq_blocks(&e->kv_i8, 0, n_blks);
         parked_slot_clear(in_s, 1);
         (void)qw_engine_reset(e);
         e->active_slot = slot_id;
@@ -425,6 +456,7 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
 
     e->logits_valid = 0;
     if (has_fh && qw_eng_recompute_logits_from_final_hidden(e) != 0) {
+        if (used_paged) qw_kv_paged_free_seq_blocks(&e->kv_i8, 0, n_blks);
         parked_slot_clear(in_s, 1);
         (void)qw_engine_reset(e);
         e->active_slot = slot_id;
@@ -433,6 +465,7 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
     }
 
     if (cudaStreamSynchronize(e->stream) != cudaSuccess) {
+        if (used_paged) qw_kv_paged_free_seq_blocks(&e->kv_i8, 0, n_blks);
         parked_slot_clear(in_s, 1);
         (void)qw_engine_reset(e);
         e->active_slot = slot_id;
@@ -442,7 +475,7 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
     e->h2d_pending = 0;
 
     memcpy(e->token_history, in_s->token_history, (size_t)new_pos * sizeof(int32_t));
-    e->mtp.kv_pos = (e->mtp.enabled && new_pos > 0) ? (new_pos - 1) : 0;
+    e->mtp.kv_pos = new_mtp;
     e->mtp.gdn_bank = 0;
     (void)has_mtp;
     qw_prompt_lookup_rebuild(&e->lookup, e->token_history, new_pos);
@@ -456,7 +489,20 @@ int qw_slot_switch(qw_engine *e, int slot_id) {
     e->active_slot = slot_id;
     qw_eng_sync_seq0_from_primary(e);
     e->seq[0].is_identity = 1;
-    e->seq[0].blk_table_synced_blks = 0;
+    if (used_paged && n_blks > 0) {
+        int hot = e->kv_i8.hot_blocks;
+        int first_hot = (n_blks > hot) ? (n_blks - hot) : 0;
+        for (int lb = first_hot; lb < n_blks; lb++) {
+            int32_t pb = e->kv_i8.blk_tables_host[0][lb];
+            if (pb != lb || e->kv_i8.phys_to_hot[lb] != (lb % hot)) {
+                e->seq[0].is_identity = 0;
+                break;
+            }
+        }
+        e->seq[0].blk_table_synced_blks = n_blks;
+    } else {
+        e->seq[0].blk_table_synced_blks = 0;
+    }
     slot_enforce_ram_budget(e, 0, -1, -1);
     return 0;
 }
