@@ -552,9 +552,19 @@ int qw_kv_paged_cow_block(
     return 0;
 }
 
-int qw_kv_paged_clone_radix_block(
+static int kv_slot_in_avoid_range(int sl, int lo_lb, int hi_lb, int hot) {
+    if (lo_lb >= hi_lb || hot <= 0 || sl < 0) return 0;
+    if (hi_lb - lo_lb >= hot) return 1;
+    int s0 = lo_lb % hot;
+    int s1 = (hi_lb - 1) % hot;
+    return (s0 <= s1) ? (sl >= s0 && sl <= s1) : (sl >= s0 || sl <= s1);
+}
+
+int qw_kv_paged_clone_radix_block_avoid(
     qw_kv_tiered *kv,
     int32_t old_pb,
+    int avoid_lo_lb,
+    int avoid_hi_lb,
     int32_t *out_new_pb,
     cudaStream_t stream
 ) {
@@ -567,24 +577,117 @@ int qw_kv_paged_clone_radix_block(
     if (kv->phys_refcnt[old_pb] == 0u) {
         return -1;
     }
+    if (avoid_lo_lb < 0) avoid_lo_lb = 0;
+    if (avoid_hi_lb > kv->max_blocks) avoid_hi_lb = kv->max_blocks;
 
-    int32_t new_pb = -1, new_slot = -1, evict_pb = -1;
-    /* Allocate top-down (seq_id=1 direction) from hot_blocks-1 so clones avoid B=1 identity blocks [0..pos/4]. */
-    if (kv_paged_alloc_phys(kv, 1, -1, &old_pb, 1, &new_pb, &new_slot, &evict_pb) != 0) {
+    int max_b = kv->max_blocks;
+    int hot = kv->hot_blocks;
+    int top_hot = (hot < max_b) ? hot : max_b;
+    int32_t new_pb = -1;
+
+    /* Allocate top-down outside [avoid_lo_lb, avoid_hi_lb), never calling evict_cb while caller iterates radix nodes. */
+    for (int p = top_hot - 1; p >= 0; p--) {
+        if (kv->phys_refcnt[p] == 0u && !(avoid_lo_lb < avoid_hi_lb && p >= avoid_lo_lb && p < avoid_hi_lb)) {
+            new_pb = p;
+            break;
+        }
+    }
+    if (new_pb < 0) {
+        for (int p = top_hot; p < max_b; p++) {
+            if (kv->phys_refcnt[p] == 0u && !(avoid_lo_lb < avoid_hi_lb && p >= avoid_lo_lb && p < avoid_hi_lb)) {
+                new_pb = p;
+                break;
+            }
+        }
+    }
+    if (new_pb < 0) {
         return -1;
+    }
+
+    int32_t new_slot = -1;
+    int32_t evict_pb = -1;
+    int all_hot_avoided = (hot > 0 && avoid_lo_lb < avoid_hi_lb && (avoid_hi_lb - avoid_lo_lb) >= hot);
+
+    if (!all_hot_avoided && hot > 0) {
+        if (new_pb < hot && kv->hot_owner[new_pb] < 0 &&
+            !kv_slot_in_avoid_range(new_pb, avoid_lo_lb, avoid_hi_lb, hot)) {
+            new_slot = new_pb;
+            kv->hot_owner[new_slot] = new_pb;
+            kv->phys_to_hot[new_pb] = new_slot;
+            kv->n_hot_used++;
+        } else if (kv->n_hot_used < hot) {
+            for (int i = 0; i < hot; i++) {
+                int cand = (kv->next_evict_slot + i) % hot;
+                if (kv->hot_owner[cand] < 0 &&
+                    !kv_slot_in_avoid_range(cand, avoid_lo_lb, avoid_hi_lb, hot)) {
+                    new_slot = cand;
+                    kv->next_evict_slot = (cand + 1) % hot;
+                    kv->hot_owner[new_slot] = new_pb;
+                    kv->phys_to_hot[new_pb] = new_slot;
+                    kv->n_hot_used++;
+                    break;
+                }
+            }
+        }
+        if (new_slot < 0 && kv->has_host_tier) {
+            for (int i = 0; i < hot; i++) {
+                int cand = (kv->next_evict_slot + i) % hot;
+                if (kv_slot_in_avoid_range(cand, avoid_lo_lb, avoid_hi_lb, hot)) continue;
+                int32_t owner = kv->hot_owner[cand];
+                if (owner < 0) {
+                    new_slot = cand;
+                    kv->next_evict_slot = (cand + 1) % hot;
+                    kv->hot_owner[new_slot] = new_pb;
+                    kv->phys_to_hot[new_pb] = new_slot;
+                    kv->n_hot_used++;
+                    break;
+                }
+                if (owner == old_pb) continue;
+                if (owner < max_b && kv->phys_active_refcnt[owner] > 0u) continue;
+                if (owner < max_b && kv->phys_refcnt[owner] > 1u) continue;
+                new_slot = cand;
+                kv->next_evict_slot = (cand + 1) % hot;
+                evict_pb = owner;
+                if (owner < max_b) {
+                    kv->phys_to_hot[owner] = -1;
+                }
+                kv->hot_owner[new_slot] = new_pb;
+                kv->phys_to_hot[new_pb] = new_slot;
+                break;
+            }
+        }
+    }
+
+    if (new_slot < 0 && !kv->has_host_tier) {
+        return -1;
+    }
+
+    kv_phys_inc_ref(kv, new_pb, 0);
+    if (new_slot < 0) {
+        kv->phys_to_hot[new_pb] = -1;
     }
 
     if (kv_paged_copy_block_data(kv, old_pb, new_pb, new_slot, evict_pb, stream) != 0) {
-        kv_phys_dec_ref(kv, new_pb, 1);
+        if (evict_pb >= 0 && evict_pb < max_b && new_slot >= 0 && new_slot < hot) {
+            kv->hot_owner[new_slot] = evict_pb;
+            kv->phys_to_hot[evict_pb] = new_slot;
+            kv->phys_to_hot[new_pb] = -1;
+        }
+        kv_phys_dec_ref(kv, new_pb, 0);
         return -1;
     }
 
-    /* Convert new_pb's refcount from active seq ref to idle radix-only ref (phys_refcnt=1, phys_active_refcnt=0). */
-    if (kv->phys_active_refcnt[new_pb] > 0u) {
-        kv->phys_active_refcnt[new_pb]--;
-    }
     *out_new_pb = new_pb;
     return 0;
+}
+
+int qw_kv_paged_clone_radix_block(
+    qw_kv_tiered *kv,
+    int32_t old_pb,
+    int32_t *out_new_pb,
+    cudaStream_t stream
+) {
+    return qw_kv_paged_clone_radix_block_avoid(kv, old_pb, 0, 0, out_new_pb, stream);
 }
 
 int qw_kv_paged_share_blocks(

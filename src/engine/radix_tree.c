@@ -271,6 +271,52 @@ static int radix_b1_pb_conflicts(const qw_kv_tiered *kv, int32_t pb, int lo_lb, 
     return 0;
 }
 
+static int radix_cow_migrate_pb(qw_engine *e, int32_t old_pb, int lo_lb, int hi_lb) {
+    qw_kv_tiered *kv = &e->kv_i8;
+    if (old_pb < 0 || old_pb >= kv->max_blocks) return -1;
+    if (kv->phys_refcnt[old_pb] <= kv->phys_active_refcnt[old_pb]) return 0;
+
+    int32_t new_pb = -1;
+    if (qw_kv_paged_clone_radix_block_avoid(kv, old_pb, lo_lb, hi_lb, &new_pb, e->stream) != 0) {
+        return -1;
+    }
+    if (radix_b1_pb_conflicts(kv, new_pb, lo_lb, hi_lb)) {
+        qw_kv_paged_release_radix(kv, new_pb);
+        return -1;
+    }
+
+    int used_initial_ref = 0;
+    for (int i = 1; i < QW_RADIX_POOL_CAP; i++) {
+        qw_radix_node *nd = &e->radix.nodes[i];
+        if (!nd->in_use) continue;
+        for (int k = 0; k < nd->n_full_blks; k++) {
+            if (nd->full_phys_blks[k] == old_pb) {
+                if (used_initial_ref) {
+                    qw_kv_paged_retain_radix(kv, new_pb);
+                } else {
+                    used_initial_ref = 1;
+                }
+                nd->full_phys_blks[k] = new_pb;
+                qw_kv_paged_release_radix(kv, old_pb);
+            }
+        }
+        if (nd->tail_pb == old_pb) {
+            if (used_initial_ref) {
+                qw_kv_paged_retain_radix(kv, new_pb);
+            } else {
+                used_initial_ref = 1;
+            }
+            nd->tail_pb = new_pb;
+            qw_kv_paged_release_radix(kv, old_pb);
+        }
+    }
+    if (!used_initial_ref) {
+        qw_kv_paged_release_radix(kv, new_pb);
+        return -1;
+    }
+    return 0;
+}
+
 void qw_eng_radix_prepare_b1_write(qw_engine *e, int lo_lb, int hi_lb) {
     if (!e || e->opt.kv_dtype != QW_KV_INT8 || e->radix.n_nodes <= 0) return;
     qw_kv_tiered *kv = &e->kv_i8;
@@ -279,45 +325,22 @@ void qw_eng_radix_prepare_b1_write(qw_engine *e, int lo_lb, int hi_lb) {
     if (lo_lb >= hi_lb) return;
 
     /*
-     * Copy-on-Write preservation of the single frontier block `lo_lb` (> 0) when B=1 extends forward
-     * past a radix checkpoint (e.g. MTP layer-10 writing pos-1 or appending into a partial tail block).
-     * Cloning that single 4-token block top-down keeps the entire ancestor radix prefix intact in O(1)!
+     * Copy-on-Write preservation of all conflicting Radix blocks (both single-block frontier
+     * extensions `lo_lb > 0` and full B=1 slot switches / prefills `lo_lb == 0`).
+     * Migrating conflicting blocks top-down outside `[lo_lb, hi_lb)` keeps shared multi-session
+     * Radix subtrees completely intact across B=1 <-> Batched transitions.
      */
-    if (lo_lb > 0 && kv->phys_refcnt[lo_lb] > kv->phys_active_refcnt[lo_lb]) {
-        int32_t new_pb = -1;
-        if (qw_kv_paged_clone_radix_block(kv, lo_lb, &new_pb, e->stream) == 0) {
-            if (!radix_b1_pb_conflicts(kv, new_pb, lo_lb, hi_lb)) {
-                int used_initial_ref = 0;
-                for (int i = 1; i < QW_RADIX_POOL_CAP; i++) {
-                    qw_radix_node *nd = &e->radix.nodes[i];
-                    if (!nd->in_use) continue;
-                    for (int k = 0; k < nd->n_full_blks; k++) {
-                        if (nd->full_phys_blks[k] == lo_lb) {
-                            if (used_initial_ref) {
-                                qw_kv_paged_retain_radix(kv, new_pb);
-                            } else {
-                                used_initial_ref = 1;
-                            }
-                            nd->full_phys_blks[k] = new_pb;
-                            qw_kv_paged_release_radix(kv, lo_lb);
-                        }
-                    }
-                    if (nd->tail_pb == lo_lb) {
-                        if (used_initial_ref) {
-                            qw_kv_paged_retain_radix(kv, new_pb);
-                        } else {
-                            used_initial_ref = 1;
-                        }
-                        nd->tail_pb = new_pb;
-                        qw_kv_paged_release_radix(kv, lo_lb);
-                    }
-                }
-                if (!used_initial_ref) {
-                    qw_kv_paged_release_radix(kv, new_pb);
-                }
-            } else {
-                qw_kv_paged_release_radix(kv, new_pb);
+    for (int i = 1; i < QW_RADIX_POOL_CAP; i++) {
+        qw_radix_node *nd = &e->radix.nodes[i];
+        if (!nd->in_use) continue;
+        for (int k = 0; k < nd->n_full_blks; k++) {
+            int32_t pb = nd->full_phys_blks[k];
+            if (radix_b1_pb_conflicts(kv, pb, lo_lb, hi_lb)) {
+                (void)radix_cow_migrate_pb(e, pb, lo_lb, hi_lb);
             }
+        }
+        if (nd->tail_pb >= 0 && radix_b1_pb_conflicts(kv, nd->tail_pb, lo_lb, hi_lb)) {
+            (void)radix_cow_migrate_pb(e, nd->tail_pb, lo_lb, hi_lb);
         }
     }
 

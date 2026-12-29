@@ -681,6 +681,10 @@ impl QwenEngine {
         let (mut cands, mut n_slots) = self.eval_slot_candidates(prompt_tokens, images_meta)?;
         let mut chosen_slot = choose_best_slot_ex(&cands[..n_slots], prev_slot, &[]).unwrap_or(0);
         let best_slot_lcp = cands[..n_slots].iter().map(|c| c.lcp).max().unwrap_or(0);
+        let live_pos0 = self.pos().max(0) as usize;
+        let best_slot_is_live = chosen_slot == prev_slot
+            && cands[chosen_slot].pos > 0
+            && live_pos0 == cands[chosen_slot].pos;
 
         let batch_ok = self.batch_max() > 1;
         let radix_avail = if images_meta.is_empty() && batch_ok {
@@ -688,7 +692,13 @@ impl QwenEngine {
         } else {
             0
         };
-        if should_use_b1_radix_prefix(images_meta.is_empty(), batch_ok, radix_avail, best_slot_lcp)
+        if should_use_b1_radix_prefix(
+            images_meta.is_empty(),
+            batch_ok,
+            best_slot_is_live,
+            radix_avail,
+            best_slot_lcp,
+        )
         {
             if let Some(out) = self.prepare_prompt_from_radix(
                 prompt_tokens,

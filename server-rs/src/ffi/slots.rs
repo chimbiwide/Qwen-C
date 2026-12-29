@@ -41,18 +41,28 @@ pub(crate) fn choose_prefix_load_source(
     }
 }
 
-/// Returns `true` when an idle `B=1` text-only request should warm-start from the GPU Radix Cache
-/// because a prior batched turn skipped host slot-save and Radix beats all parked slots by `>= 64` tokens.
+/// Returns `true` when an idle `B=1` text-only request should warm-start from the GPU Radix Cache:
+/// - When `best_slot_is_live` (the best matching slot is already live on GPU in `B=1` buffers with
+///   zero restore cost), require Radix to beat `best_slot_lcp` by `>= B1_RADIX_MIN_ADVANTAGE` (64).
+/// - When `!best_slot_is_live` (all candidate slots are parked in host RAM or empty), prefer
+///   zero-copy GPU Radix whenever `radix_avail >= MIN_SESSION_HIT_TOKENS` (24) and
+///   `radix_avail >= best_slot_lcp` (including ties), avoiding a redundant PCIe `qw_slot_switch`.
 #[inline]
 pub(crate) fn should_use_b1_radix_prefix(
     is_text_only: bool,
     batch_supported: bool,
+    best_slot_is_live: bool,
     radix_avail: usize,
     best_slot_lcp: usize,
 ) -> bool {
-    is_text_only
-        && batch_supported
-        && radix_avail.saturating_sub(best_slot_lcp) >= B1_RADIX_MIN_ADVANTAGE
+    if !is_text_only || !batch_supported {
+        return false;
+    }
+    if best_slot_is_live {
+        radix_avail.saturating_sub(best_slot_lcp) >= B1_RADIX_MIN_ADVANTAGE
+    } else {
+        radix_avail >= MIN_SESSION_HIT_TOKENS && radix_avail >= best_slot_lcp
+    }
 }
 
 /// Returns `true` when `preferred_slot` holds a parked host-RAM snapshot (`occupied && !is_active`)

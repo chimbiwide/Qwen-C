@@ -197,15 +197,23 @@ fn test_choose_prefix_load_source_eliminates_double_restore() {
 #[test]
 fn test_should_use_b1_radix_prefix_threshold() {
     assert_eq!(B1_RADIX_MIN_ADVANTAGE, 64);
-    assert!(should_use_b1_radix_prefix(true, true, 64, 0));
-    assert!(!should_use_b1_radix_prefix(true, true, 63, 0));
-    assert!(should_use_b1_radix_prefix(true, true, 1064, 1000));
-    assert!(!should_use_b1_radix_prefix(true, true, 1063, 1000));
+    // Live GPU slot (`best_slot_is_live = true`): requires >= 64-token advantage over live slot.
+    assert!(should_use_b1_radix_prefix(true, true, true, 64, 0));
+    assert!(!should_use_b1_radix_prefix(true, true, true, 63, 0));
+    assert!(should_use_b1_radix_prefix(true, true, true, 1064, 1000));
+    assert!(!should_use_b1_radix_prefix(true, true, true, 1063, 1000));
+    assert!(!should_use_b1_radix_prefix(true, true, true, 1164, 1164));
+    // Parked host-RAM or empty slots (`best_slot_is_live = false`): prefers zero-copy GPU Radix
+    // whenever radix_avail >= 24 and radix_avail >= best_slot_lcp (including exact ties!).
+    assert!(should_use_b1_radix_prefix(true, true, false, 1164, 1164));
+    assert!(should_use_b1_radix_prefix(true, true, false, 24, 0));
+    assert!(!should_use_b1_radix_prefix(true, true, false, 23, 0));
+    assert!(!should_use_b1_radix_prefix(true, true, false, 1000, 1001));
     // Multimodal or non-batch (BF16) never triggers B=1 radix path.
-    assert!(!should_use_b1_radix_prefix(false, true, 85_000, 0));
-    assert!(!should_use_b1_radix_prefix(true, false, 85_000, 0));
+    assert!(!should_use_b1_radix_prefix(false, true, false, 85_000, 0));
+    assert!(!should_use_b1_radix_prefix(true, false, false, 85_000, 0));
     // Overflow guard against saturating_add wraparound.
-    assert!(!should_use_b1_radix_prefix(true, true, usize::MAX, usize::MAX));
+    assert!(!should_use_b1_radix_prefix(true, true, true, usize::MAX, usize::MAX));
 }
 
 #[test]

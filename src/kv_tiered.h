@@ -261,6 +261,19 @@ int qw_kv_paged_clone_radix_block(
     cudaStream_t stream
 );
 
+/*
+ * Copy-on-Write clone of a Radix physical block placing both the new physical block ID and its hot
+ * VRAM slot outside B=1's upcoming write range [avoid_lo_lb, avoid_hi_lb) without invoking evict_cb.
+ */
+int qw_kv_paged_clone_radix_block_avoid(
+    qw_kv_tiered *kv,
+    int32_t old_pb,
+    int avoid_lo_lb,
+    int avoid_hi_lb,
+    int32_t *out_new_pb,
+    cudaStream_t stream
+);
+
 /* Zero-copy share physical blocks src_phys_blks[0..n_blks-1] into empty dst_seq_id[0..n_blks-1]. */
 int qw_kv_paged_share_blocks(
     qw_kv_tiered *kv,
