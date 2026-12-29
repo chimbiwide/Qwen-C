@@ -4,14 +4,6 @@
 #include <limits.h>
 #include <string.h>
 
-static int kv_is_pinned_blk(int32_t pb, const int32_t *pinned_blks, int n_pinned) {
-    if (!pinned_blks || n_pinned <= 0) return 0;
-    for (int i = 0; i < n_pinned; i++) {
-        if (pinned_blks[i] == pb) return 1;
-    }
-    return 0;
-}
-
 static inline void kv_phys_inc_ref(qw_kv_tiered *kv, int32_t pb, int is_active) {
     uint16_t prev = kv->phys_refcnt[pb];
     if (prev == 0u) kv->n_phys_used++;
@@ -218,7 +210,7 @@ static int kv_paged_alloc_phys(
                     kv->phys_to_hot[pb] = slot;
                     break;
                 }
-                if (kv_is_pinned_blk(owner, pinned_blks, n_pinned)) continue;
+                if (qw_kv_is_pinned_blk(owner, pinned_blks, n_pinned)) continue;
                 if (pass == 0 && owner < max_b && kv->phys_active_refcnt[owner] > 0u) continue;
                 if (pass == 1 && owner < max_b && kv->phys_refcnt[owner] > 1u) continue;
                 slot = cand;

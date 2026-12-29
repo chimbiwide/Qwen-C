@@ -270,6 +270,21 @@ int qw_kv_paged_share_blocks(
     cudaStream_t stream
 );
 
+/*
+ * Promote cold shared physical blocks in seq_id[0..n_blks-1] (phys_to_hot[pb] < 0) back into hot VRAM
+ * using free hot slots or unpinned idle radix-only hot slots (phys_active_refcnt == 0), prioritizing
+ * attention-sink blocks (lb < 64) and recent tail blocks with coalesced contiguous H2D DMA runs.
+ * Returns 0 on success (including when no cold blocks or no reclaimable hot slots exist), -1 on error.
+ */
+int qw_kv_paged_warm_shared_blocks(
+    qw_kv_tiered *kv,
+    int seq_id,
+    int n_blks,
+    const int32_t *pinned_blks,
+    int n_pinned,
+    cudaStream_t stream
+);
+
 /* Retain/release a radix-cache (non-active) reference on physical block pb. */
 int qw_kv_paged_retain_radix(qw_kv_tiered *kv, int32_t pb);
 void qw_kv_paged_release_radix(qw_kv_tiered *kv, int32_t pb);

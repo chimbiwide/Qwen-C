@@ -23,6 +23,14 @@ static inline void qw_kv_par_memcpy(uint8_t *dst, const uint8_t *src, size_t n) 
     qw_host_par_memcpy(dst, src, n);
 }
 
+static inline int qw_kv_is_pinned_blk(int32_t pb, const int32_t *pinned_blks, int n_pinned) {
+    if (!pinned_blks || n_pinned <= 0) return 0;
+    for (int i = 0; i < n_pinned; i++) {
+        if (pinned_blks[i] == pb) return 1;
+    }
+    return 0;
+}
+
 /* Shared snapshot helpers defined in snapshot.c and reused by snapshot_paged.c. */
 QW_KV_INTERNAL int qw_kv_save_host_layers_mt(
     uint8_t *snap_buf,
