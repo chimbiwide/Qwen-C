@@ -38,6 +38,18 @@ const BATCH_PREFILL_CHUNK_SOLO: usize = 1024;
 /// Short-prompt fast-admission threshold: prompts <= this prefill immediately before stepping B=2..4.
 const BATCH_SHORT_PREFILL_FAST_ADMIT: usize = 256;
 
+/// Lock-free snapshot of server-wide cumulative turn and token counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CumulativeTokens {
+    pub total_turns: u64,
+    pub total_prompt_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_prefilled_tokens: u64,
+    pub total_thinking_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 pub struct RecordedToolCall {
     pub id: String,
     pub name: String,
@@ -238,6 +250,7 @@ fn job_is_cancelled(job: &SchedJob) -> bool {
 
 fn reject_job_early(job: SchedJob, state: &AppState, err_opt: Option<String>) {
     let turn_id = state.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let _cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
     let is_stream = job.stream_sink.is_some();
     let mode = if is_stream { "stream" } else { "sync" };
     let wait_s = job.enqueue_time.elapsed().as_secs_f64();

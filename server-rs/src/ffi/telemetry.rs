@@ -7,6 +7,7 @@ use super::raw::{
 };
 use super::types::RadixStats;
 use super::QwenEngine;
+use crate::scheduler::CumulativeTokens;
 
 #[derive(Debug, Default)]
 pub struct EngineTelemetry {
@@ -37,6 +38,13 @@ pub struct EngineTelemetry {
     pub radix_shared_blocks: AtomicU64,
     pub radix_hits: AtomicU64,
     pub radix_hit_tokens: AtomicU64,
+    pub total_turns: AtomicU64,
+    pub total_prompt_tokens: AtomicU64,
+    pub total_cached_tokens: AtomicU64,
+    pub total_prefilled_tokens: AtomicU64,
+    pub total_thinking_tokens: AtomicU64,
+    pub total_completion_tokens: AtomicU64,
+    pub total_tokens: AtomicU64,
 }
 
 impl EngineTelemetry {
@@ -59,6 +67,66 @@ impl EngineTelemetry {
             .store(r.shared_blocks.max(0) as u64, Ordering::Relaxed);
         self.radix_hits.store(r.hits, Ordering::Relaxed);
         self.radix_hit_tokens.store(r.hit_tokens, Ordering::Relaxed);
+    }
+
+    /// Atomically increments server-wide cumulative turn/token counters and returns
+    /// the post-increment cumulative snapshot.
+    pub fn record_turn_tokens(
+        &self,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+        prefilled_tokens: u64,
+        thinking_tokens: u64,
+        completion_tokens: u64,
+    ) -> CumulativeTokens {
+        let turn_total = prompt_tokens.saturating_add(completion_tokens);
+        let total_turns = self.total_turns.fetch_add(1, Ordering::Relaxed) + 1;
+        let total_prompt_tokens = self
+            .total_prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed)
+            + prompt_tokens;
+        let total_cached_tokens = self
+            .total_cached_tokens
+            .fetch_add(cached_tokens, Ordering::Relaxed)
+            + cached_tokens;
+        let total_prefilled_tokens = self
+            .total_prefilled_tokens
+            .fetch_add(prefilled_tokens, Ordering::Relaxed)
+            + prefilled_tokens;
+        let total_thinking_tokens = self
+            .total_thinking_tokens
+            .fetch_add(thinking_tokens, Ordering::Relaxed)
+            + thinking_tokens;
+        let total_completion_tokens = self
+            .total_completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed)
+            + completion_tokens;
+        let total_tokens = self
+            .total_tokens
+            .fetch_add(turn_total, Ordering::Relaxed)
+            + turn_total;
+        CumulativeTokens {
+            total_turns,
+            total_prompt_tokens,
+            total_cached_tokens,
+            total_prefilled_tokens,
+            total_thinking_tokens,
+            total_completion_tokens,
+            total_tokens,
+        }
+    }
+
+    /// Lock-free snapshot of server-wide cumulative turn and token counters.
+    pub fn cumulative_tokens(&self) -> CumulativeTokens {
+        CumulativeTokens {
+            total_turns: self.total_turns.load(Ordering::Relaxed),
+            total_prompt_tokens: self.total_prompt_tokens.load(Ordering::Relaxed),
+            total_cached_tokens: self.total_cached_tokens.load(Ordering::Relaxed),
+            total_prefilled_tokens: self.total_prefilled_tokens.load(Ordering::Relaxed),
+            total_thinking_tokens: self.total_thinking_tokens.load(Ordering::Relaxed),
+            total_completion_tokens: self.total_completion_tokens.load(Ordering::Relaxed),
+            total_tokens: self.total_tokens.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -87,6 +155,7 @@ fn build_mem_info(
     for s in 0..n_slots {
         slot_pos.push(tel.slot_pos[s].load(Ordering::Relaxed) as i32);
     }
+    let cum = tel.cumulative_tokens();
     MemInfo {
         vram_used_bytes,
         vram_total_bytes,
@@ -127,6 +196,13 @@ fn build_mem_info(
         radix_shared_blocks: tel.radix_shared_blocks.load(Ordering::Relaxed) as i32,
         radix_hits: tel.radix_hits.load(Ordering::Relaxed),
         radix_hit_tokens: tel.radix_hit_tokens.load(Ordering::Relaxed),
+        total_turns: cum.total_turns,
+        total_prompt_tokens: cum.total_prompt_tokens,
+        total_cached_tokens: cum.total_cached_tokens,
+        total_prefilled_tokens: cum.total_prefilled_tokens,
+        total_thinking_tokens: cum.total_thinking_tokens,
+        total_completion_tokens: cum.total_completion_tokens,
+        total_tokens: cum.total_tokens,
     }
 }
 
@@ -212,6 +288,13 @@ pub struct MemInfo {
     pub radix_shared_blocks: i32,
     pub radix_hits: u64,
     pub radix_hit_tokens: u64,
+    pub total_turns: u64,
+    pub total_prompt_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_prefilled_tokens: u64,
+    pub total_thinking_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
 }
 
 impl QwenEngine {
@@ -286,5 +369,90 @@ impl QwenEngine {
             self.vision_enabled,
             tel,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_cumulative_token_accounting_and_mem_info_json() {
+        let tel = EngineTelemetry::default();
+        assert_eq!(tel.cumulative_tokens(), CumulativeTokens::default());
+
+        let s1 = tel.record_turn_tokens(1000, 800, 200, 50, 120);
+        assert_eq!(
+            s1,
+            CumulativeTokens {
+                total_turns: 1,
+                total_prompt_tokens: 1000,
+                total_cached_tokens: 800,
+                total_prefilled_tokens: 200,
+                total_thinking_tokens: 50,
+                total_completion_tokens: 120,
+                total_tokens: 1120,
+            }
+        );
+
+        let s2 = tel.record_turn_tokens(500, 500, 0, 10, 40);
+        assert_eq!(
+            s2,
+            CumulativeTokens {
+                total_turns: 2,
+                total_prompt_tokens: 1500,
+                total_cached_tokens: 1300,
+                total_prefilled_tokens: 200,
+                total_thinking_tokens: 60,
+                total_completion_tokens: 160,
+                total_tokens: 1660,
+            }
+        );
+
+        // Early abort/error turn increments total_turns without fabricating tokens.
+        let s3 = tel.record_turn_tokens(0, 0, 0, 0, 0);
+        assert_eq!(s3.total_turns, 3);
+        assert_eq!(s3.total_tokens, 1660);
+        assert_eq!(tel.cumulative_tokens(), s3);
+
+        let mi = build_mem_info(1024, 4096, 2048, 64, 1_048_576, 2, true, 2, true, &tel);
+        let val = serde_json::to_value(&mi).unwrap();
+        assert_eq!(val["total_turns"], 3);
+        assert_eq!(val["total_prompt_tokens"], 1500);
+        assert_eq!(val["total_cached_tokens"], 1300);
+        assert_eq!(val["total_prefilled_tokens"], 200);
+        assert_eq!(val["total_thinking_tokens"], 60);
+        assert_eq!(val["total_completion_tokens"], 160);
+        assert_eq!(val["total_tokens"], 1660);
+    }
+
+    #[test]
+    fn test_cumulative_token_accounting_concurrent_threads() {
+        let tel = Arc::new(EngineTelemetry::default());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = tel.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    let _ = t.record_turn_tokens(100, 75, 25, 10, 20);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            tel.cumulative_tokens(),
+            CumulativeTokens {
+                total_turns: 800,
+                total_prompt_tokens: 80_000,
+                total_cached_tokens: 60_000,
+                total_prefilled_tokens: 20_000,
+                total_thinking_tokens: 8_000,
+                total_completion_tokens: 16_000,
+                total_tokens: 96_000,
+            }
+        );
     }
 }

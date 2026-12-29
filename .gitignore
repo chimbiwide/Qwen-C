@@ -32,3 +32,7 @@ tools/vram_used_bytes.c
 qwen-server
 server-rs/target/
 build-*/
+
+# Runtime server logs
+/logs/
+/*.log

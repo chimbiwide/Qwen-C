@@ -612,6 +612,17 @@ impl ActiveReq {
         }
 
         if let Some(err) = self.error.take() {
+            let _cum = if self.t_first_tok.is_some() || self.completion_tokens > 0 {
+                state.telemetry.record_turn_tokens(
+                    self.prompt_tokens.len() as u64,
+                    self.cached_tokens as u64,
+                    self.prefilled_tokens as u64,
+                    self.reason_tokens as u64,
+                    self.completion_tokens as u64,
+                )
+            } else {
+                state.telemetry.record_turn_tokens(0, 0, 0, 0, 0)
+            };
             if let Some(rtx) = self.ready_tx.take() {
                 let _ = rtx.send(Err(err.clone()));
             }
@@ -635,6 +646,7 @@ impl ActiveReq {
         }
 
         if self.cancelled_in_prefill {
+            let _cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
             if let Some(rtx) = self.ready_tx.take() {
                 let _ = rtx.send(Err("client disconnected".to_string()));
             }
@@ -706,7 +718,19 @@ impl ActiveReq {
             if self.tool_call_count > 0 && self.finish_reason == "stop" {
                 self.finish_reason = "tool_calls";
             }
+        }
 
+        // Record cumulative token accounting BEFORE delivering final SSE / sync response so an
+        // immediate GET /v1/memory observes the completed turn's totals.
+        let _cum = state.telemetry.record_turn_tokens(
+            self.prompt_tokens.len() as u64,
+            self.cached_tokens as u64,
+            self.prefilled_tokens as u64,
+            self.reason_tokens as u64,
+            self.completion_tokens as u64,
+        );
+
+        if !self.disconnected {
             self.sse.send_start(
                 self.prompt_tokens.len(),
                 self.cached_tokens,
@@ -764,34 +788,18 @@ impl ActiveReq {
                     read_host_rss_bytes() as u64,
                 ),
             };
-            let turn_mtp_drafted = if self.peak_batch == 1 {
-                spec_after
-                    .mtp_drafted
-                    .saturating_sub(self.spec_before.mtp_drafted)
-            } else {
-                0
-            };
-            let turn_mtp_accepted = if self.peak_batch == 1 {
-                spec_after
-                    .mtp_accepted
-                    .saturating_sub(self.spec_before.mtp_accepted)
-            } else {
-                0
-            };
-            let turn_lookup_drafted = if self.peak_batch == 1 {
-                spec_after
-                    .lookup_drafted
-                    .saturating_sub(self.spec_before.lookup_drafted)
-            } else {
-                0
-            };
-            let turn_lookup_accepted = if self.peak_batch == 1 {
-                spec_after
-                    .lookup_accepted
-                    .saturating_sub(self.spec_before.lookup_accepted)
-            } else {
-                0
-            };
+            let turn_mtp_drafted = spec_after
+                .mtp_drafted
+                .saturating_sub(self.spec_before.mtp_drafted);
+            let turn_mtp_accepted = spec_after
+                .mtp_accepted
+                .saturating_sub(self.spec_before.mtp_accepted);
+            let turn_lookup_drafted = spec_after
+                .lookup_drafted
+                .saturating_sub(self.spec_before.lookup_drafted);
+            let turn_lookup_accepted = spec_after
+                .lookup_accepted
+                .saturating_sub(self.spec_before.lookup_accepted);
             emit_turn_log(&TurnLog {
                 turn: self.turn_id,
                 stream: self.is_stream,
