@@ -143,21 +143,33 @@ impl QwenEngine {
         (unsafe { qw_batch_can_use_b1_fast(self.ptr, seq_id) }) == 1
     }
 
-    pub fn batch_release_to_b1_fast(&mut self, slot_id: usize) -> Result<(), String> {
+    /// Releases an identity `seq 0` back to the `B=1` fast path, clearing `preferred_slot` first
+    /// if it holds a parked host-RAM snapshot (`occupied && !is_active`) so C never leaks a stale
+    /// duplicate or evicts a protected Tier-0 main session. Returns the actual `self.slot_active()`.
+    pub fn batch_release_to_b1_fast(&mut self, preferred_slot: usize) -> Result<usize, String> {
+        if !self.batch_can_use_b1_fast(0) {
+            return Err("qw_batch_release_to_b1_fast precondition failed".to_string());
+        }
+        if self.batch_seq_is_active(0) && self.slot_is_parked(preferred_slot) {
+            self.slot_clear(preferred_slot)?;
+        }
         let rc = unsafe { qw_batch_release_to_b1_fast(self.ptr) };
         if rc != 0 {
             return Err("qw_batch_release_to_b1_fast failed".to_string());
         }
-        if slot_id < QW_MAX_SLOTS {
+        let active = self.slot_active();
+        if active < QW_MAX_SLOTS {
             let keep = self.pos().max(0) as usize;
-            self.cached_images[slot_id] = self.seq_cached_images[0]
+            self.cached_images[active] = self.seq_cached_images[0]
                 .iter()
                 .filter(|s| s.end <= keep)
                 .cloned()
                 .collect();
+            self.slot_clock += 1;
+            self.slot_stamp[active] = self.slot_clock;
         }
         self.seq_cached_images[0].clear();
-        Ok(())
+        Ok(active)
     }
 
     /// Promotes a lone surviving batch `seq_id` (including `seq_id != 0`!) back to primary B=1

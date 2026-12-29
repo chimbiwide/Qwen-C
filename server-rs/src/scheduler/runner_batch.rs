@@ -676,8 +676,10 @@ pub(super) fn step_batched_mode(
         let slot_id = active[0].slot_id;
         if eng.batch_can_use_b1_fast(seq_id) {
             reset_solo_hysteresis();
-            if eng.batch_release_to_b1_fast(slot_id).is_ok() {
-                let req0 = active.pop().unwrap();
+            if let Ok(active_slot) = eng.batch_release_to_b1_fast(slot_id) {
+                eng.sync_slot_telemetry(&state.telemetry);
+                let mut req0 = active.pop().unwrap();
+                req0.slot_id = active_slot;
                 Some(SchedMode::Single(req0))
             } else {
                 Some(SchedMode::Batched(active))

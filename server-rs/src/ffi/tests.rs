@@ -11,7 +11,8 @@ use super::raw::{
 };
 use super::slots::{
     choose_best_slot, choose_best_slot_ex, choose_prefix_load_source, clamp_slot_lcp,
-    should_use_b1_radix_prefix, PrefixLoadSource, SlotCandidate, B1_RADIX_MIN_ADVANTAGE,
+    should_clear_parked_slot_before_b1_release, should_use_b1_radix_prefix, PrefixLoadSource,
+    SlotCandidate, B1_RADIX_MIN_ADVANTAGE,
 };
 use super::types::{CachedImageSpan, PreppedImage};
 use super::QwenEngine;
@@ -203,8 +204,19 @@ fn test_should_use_b1_radix_prefix_threshold() {
     // Multimodal or non-batch (BF16) never triggers B=1 radix path.
     assert!(!should_use_b1_radix_prefix(false, true, 85_000, 0));
     assert!(!should_use_b1_radix_prefix(true, false, 85_000, 0));
-    // Saturating add guard against overflow.
+    // Overflow guard against saturating_add wraparound.
     assert!(!should_use_b1_radix_prefix(true, true, usize::MAX, usize::MAX));
+}
+
+#[test]
+fn test_should_clear_parked_slot_before_b1_release_guards_live_state() {
+    // Parked host-RAM slot (`occupied && !is_active`) MUST be cleared before B=1 release.
+    assert!(should_clear_parked_slot_before_b1_release(true, false));
+    // Live active GPU slot (`is_active == true`) MUST NEVER be cleared (would trigger qw_engine_reset).
+    assert!(!should_clear_parked_slot_before_b1_release(true, true));
+    assert!(!should_clear_parked_slot_before_b1_release(false, true));
+    // Empty unoccupied slot needs no clear.
+    assert!(!should_clear_parked_slot_before_b1_release(false, false));
 }
 
 #[test]

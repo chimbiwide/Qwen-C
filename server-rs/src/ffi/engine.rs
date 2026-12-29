@@ -609,8 +609,7 @@ impl QwenEngine {
         tel.store_radix_stats(&self.radix_stats());
         let suffix = &prompt_tokens[radix_pos..];
         let slot_out = if seq0 == 0 && self.batch_can_use_b1_fast(0) {
-            self.batch_release_to_b1_fast(chosen_slot)?;
-            let active = self.slot_active();
+            let active = self.batch_release_to_b1_fast(chosen_slot)?;
             self.cached_images[active].clear();
             if !suffix.is_empty() {
                 self.prefill_text_suffix_b1(

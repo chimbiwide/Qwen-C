@@ -55,6 +55,18 @@ pub(crate) fn should_use_b1_radix_prefix(
         && radix_avail.saturating_sub(best_slot_lcp) >= B1_RADIX_MIN_ADVANTAGE
 }
 
+/// Returns `true` when `preferred_slot` holds a parked host-RAM snapshot (`occupied && !is_active`)
+/// that must be cleared via `qw_slot_clear` before `qw_batch_release_to_b1_fast` so C's
+/// `qw_eng_ensure_active_slot_unoccupied` neither duplicates stale state nor evicts a protected slot.
+/// Never returns `true` when `slot_is_live_active` (where `qw_slot_clear` would call `qw_engine_reset`).
+#[inline]
+pub(crate) fn should_clear_parked_slot_before_b1_release(
+    slot_occupied: bool,
+    slot_is_live_active: bool,
+) -> bool {
+    slot_occupied && !slot_is_live_active
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SlotCandidate {
     pub pos: usize,
@@ -213,6 +225,31 @@ impl QwenEngine {
             return 0;
         }
         unsafe { qw_slot_pos(self.ptr, slot_id as c_int) }.max(0)
+    }
+
+    /// Returns `true` iff `slot_id` holds a parked host-RAM snapshot (`occupied == 1 && !is_active`).
+    /// Safe to clear via `slot_clear` without triggering `qw_engine_reset` on live GPU state.
+    pub fn slot_is_parked(&self, slot_id: usize) -> bool {
+        if slot_id >= self.slot_count() {
+            return false;
+        }
+        let mut occupied: c_int = 0;
+        let mut pos: c_int = 0;
+        let mut is_active: c_int = 0;
+        let mut lru: u64 = 0;
+        let mut ram_bytes: usize = 0;
+        let rc = unsafe {
+            qw_slot_info(
+                self.ptr,
+                slot_id as c_int,
+                &mut occupied,
+                &mut pos,
+                &mut is_active,
+                &mut lru,
+                &mut ram_bytes,
+            )
+        };
+        rc == 0 && should_clear_parked_slot_before_b1_release(occupied != 0, is_active != 0)
     }
 
     #[inline]
