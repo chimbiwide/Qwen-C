@@ -275,6 +275,20 @@ cudaError_t qw_sample_shortlist_greedy_gpu(
     cudaStream_t stream
 );
 
+/* Single-sync batched shortlist greedy argmax across 1 <= B <= 4 compact [v_eff] draft rows. */
+cudaError_t qw_sample_shortlist_greedy_batch_gpu(
+    const float *const *d_logits_short_ptrs,
+    const uint8_t *const *d_presence_ptrs,
+    const float *presence_penalties,
+    int B,
+    int v_short,
+    int tail_start,
+    int vocab_size,
+    qw_sample_scratch *sc,
+    int32_t *out_tokens,
+    cudaStream_t stream
+);
+
 cudaError_t qw_sample_shortlist_dist_peek_gpu(
     const float *d_logits_short,
     const uint8_t *d_presence,

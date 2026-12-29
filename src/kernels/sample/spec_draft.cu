@@ -431,6 +431,141 @@ extern "C" cudaError_t qw_sample_shortlist_greedy_gpu(
     return cudaSuccess;
 }
 
+#define SAMPLE_SHORT_BATCH_MAX 4
+#define SAMPLE_SHORT_BATCH_BLKS 64 /* 64 * 4 = 256 <= SAMPLE_BLOCKS */
+
+struct qw_shortlist_greedy4_args {
+    const float *logits[SAMPLE_SHORT_BATCH_MAX];
+    const uint8_t *presence[SAMPLE_SHORT_BATCH_MAX];
+    float pen[SAMPLE_SHORT_BATCH_MAX];
+};
+
+__global__ void sample_prep_max_shortlist_batch4_kernel(
+    qw_shortlist_greedy4_args args, int v_eff, int v_short_eff, int tail_gap,
+    float * __restrict__ block_max, int32_t * __restrict__ block_idx
+) {
+    int row = (int)blockIdx.y, tid = (int)threadIdx.x, bid = (int)blockIdx.x;
+    int stride = (int)gridDim.x * (int)blockDim.x;
+    const float *logits = args.logits[row];
+    const uint8_t *presence = args.presence[row];
+    float presence_penalty = args.pen[row];
+    int use_pres = (presence != NULL && presence_penalty != 0.0f);
+    float best_v = -INFINITY;
+    int32_t best_i = v_eff;
+
+    if (!use_pres && (((uintptr_t)logits & 15u) == 0u)) {
+        int vec_n = v_eff >> 2;
+        const float4 *l4 = (const float4 *)logits;
+        for (int vi = bid * (int)blockDim.x + tid; vi < vec_n; vi += stride) {
+            float4 fv = l4[vi];
+            int base = vi << 2;
+            float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float v = isfinite(vals[k]) ? vals[k] : -INFINITY;
+                int32_t idx = base + k;
+                if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
+            }
+        }
+        for (int i = (vec_n << 2) + bid * (int)blockDim.x + tid; i < v_eff; i += stride) {
+            float v = isfinite(logits[i]) ? logits[i] : -INFINITY;
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (int i = bid * (int)blockDim.x + tid; i < v_eff; i += stride) {
+            float v = logits[i];
+            if (!isfinite(v)) v = -INFINITY;
+            else if (use_pres && presence[(i < v_short_eff) ? i : (i + tail_gap)] != 0) v -= presence_penalty;
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { s_v[warp] = best_v; s_i[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_v[lane] : -INFINITY;
+        int32_t idx = (lane < 8) ? s_i[lane] : v_eff;
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, v, off);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) {
+            int out_off = row * SAMPLE_SHORT_BATCH_BLKS + bid;
+            block_max[out_off] = v;
+            block_idx[out_off] = idx;
+        }
+    }
+}
+
+__global__ void sample_reduce_max_shortlist_batch4_kernel(
+    const float * __restrict__ block_max, const int32_t * __restrict__ block_idx,
+    int v_eff, int v_short_eff, int tail_gap, uint32_t * __restrict__ out_meta_u32
+) {
+    int row = (int)blockIdx.x, tid = (int)threadIdx.x;
+    float v = block_max[row * SAMPLE_SHORT_BATCH_BLKS + tid];
+    int32_t idx = block_idx[row * SAMPLE_SHORT_BATCH_BLKS + tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, v, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    __shared__ float s_v[2];
+    __shared__ int32_t s_i[2];
+    if ((tid & 31) == 0) { s_v[tid >> 5] = v; s_i[tid >> 5] = idx; }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = s_v[0];
+        int32_t bi = s_i[0];
+        if (s_v[1] > bv || (s_v[1] == bv && s_i[1] < bi)) { bv = s_v[1]; bi = s_i[1]; }
+        if (bi < 0 || bi >= v_eff || !isfinite(bv)) bi = 0;
+        out_meta_u32[row] = (uint32_t)((bi < v_short_eff) ? bi : (bi + tail_gap));
+    }
+}
+
+extern "C" cudaError_t qw_sample_shortlist_greedy_batch_gpu(
+    const float *const *d_logits_short_ptrs, const uint8_t *const *d_presence_ptrs,
+    const float *presence_penalties, int B, int v_short, int tail_start,
+    int vocab_size, qw_sample_scratch *sc, int32_t *out_tokens, cudaStream_t stream
+) {
+    if (!d_logits_short_ptrs || !sc || !out_tokens || B <= 0 || B > SAMPLE_SHORT_BATCH_MAX ||
+        vocab_size <= 0 || vocab_size > sc->vocab_size) return cudaErrorInvalidValue;
+    qw_shortlist_greedy4_args args;
+    for (int r = 0; r < SAMPLE_SHORT_BATCH_MAX; r++) {
+        if (r < B && !d_logits_short_ptrs[r]) return cudaErrorInvalidValue;
+        args.logits[r] = (r < B) ? d_logits_short_ptrs[r] : NULL;
+        args.presence[r] = (r < B && d_presence_ptrs) ? d_presence_ptrs[r] : NULL;
+        args.pen[r] = (r < B && presence_penalties) ? presence_penalties[r] : 0.0f;
+    }
+    int v_short_eff = 0, tail_start_eff = 0, tail_gap = 0, v_eff = 0;
+    resolve_shortlist_geom(v_short, tail_start, vocab_size, &v_short_eff, &tail_start_eff, &tail_gap, &v_eff);
+    (void)tail_start_eff;
+
+    sample_prep_max_shortlist_batch4_kernel<<<dim3(SAMPLE_SHORT_BATCH_BLKS, (unsigned)B), SAMPLE_THREADS, 0, stream>>>(
+        args, v_eff, v_short_eff, tail_gap, sc->block_max, sc->block_idx);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    sample_reduce_max_shortlist_batch4_kernel<<<(unsigned)B, SAMPLE_SHORT_BATCH_BLKS, 0, stream>>>(
+        sc->block_max, sc->block_idx, v_eff, v_short_eff, tail_gap, sc->d_meta_u32 + META_BATCH_OUT);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    err = cudaMemcpyAsync(sc->h_meta_u32 + META_BATCH_OUT, sc->d_meta_u32 + META_BATCH_OUT,
+                          (size_t)B * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) return err;
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return err;
+    for (int r = 0; r < B; r++) out_tokens[r] = (int32_t)sc->h_meta_u32[META_BATCH_OUT + r];
+    return cudaSuccess;
+}
+
 extern "C" cudaError_t qw_sample_shortlist_dist_peek_gpu(
     const float *d_logits_short,
     const uint8_t *d_presence,

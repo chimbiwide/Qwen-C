@@ -283,21 +283,42 @@ int qw_batch_spec_step_cached(
             if (sid == 0) e->mtp.kv_pos = e->seq[0].mtp_kv_pos;
         }
 
+        const float *g_logits[QW_BATCH_MAX];
+        const uint8_t *g_pres[QW_BATCH_MAX];
+        float g_pen[QW_BATCH_MAX];
+        int g_b[QW_BATCH_MAX];
+        int32_t g_toks[QW_BATCH_MAX];
+        int n_g = 0;
         for (int d = 0; d < B_d; d++) {
             int b = mtp_draft_items[d];
+            if (!is_greedy[b]) continue;
             int sid = items[b].seq_id;
             qw_batch_seq *sq = &e->seq[sid];
-            const qw_sampling *sp = &items[b].sampling;
-            const float *d_logits_d = e->mtp.verify_logits + (size_t)d * (size_t)V;
-            if (is_greedy[b]) {
-                if (qw_sample_shortlist_greedy_gpu(
-                        d_logits_d, use_pres[b] ? sq->d_presence : NULL, -1, -1,
-                        v_short, tail_start, V, sp->presence_penalty, &e->sample_sc,
-                        &draft[b], NULL, st) != cudaSuccess) {
-                    return -1;
-                }
-                draft_q_prob[b] = 1.0f;
-            } else {
+            g_logits[n_g] = e->mtp.verify_logits + (size_t)d * (size_t)V;
+            g_pres[n_g] = use_pres[b] ? sq->d_presence : NULL;
+            g_pen[n_g] = items[b].sampling.presence_penalty;
+            g_b[n_g] = b;
+            n_g++;
+        }
+        if (n_g > 0) {
+            if (qw_sample_shortlist_greedy_batch_gpu(
+                    g_logits, g_pres, g_pen, n_g, v_short, tail_start, V,
+                    &e->sample_sc, g_toks, st) != cudaSuccess) {
+                return -1;
+            }
+            for (int i = 0; i < n_g; i++) {
+                draft[g_b[i]] = g_toks[i];
+                draft_q_prob[g_b[i]] = 1.0f;
+            }
+        }
+
+        for (int d = 0; d < B_d; d++) {
+            int b = mtp_draft_items[d];
+            if (!is_greedy[b]) {
+                int sid = items[b].seq_id;
+                qw_batch_seq *sq = &e->seq[sid];
+                const qw_sampling *sp = &items[b].sampling;
+                const float *d_logits_d = e->mtp.verify_logits + (size_t)d * (size_t)V;
                 float *q_dst = qw_eng_batch_spec_q_probs_dev(e, b);
                 if (!q_dst || qw_sample_shortlist_dist_peek_gpu(
                         d_logits_d, use_pres[b] ? sq->d_presence : NULL, -1, -1,
