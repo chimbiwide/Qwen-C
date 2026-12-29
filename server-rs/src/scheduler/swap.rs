@@ -59,15 +59,22 @@ pub(super) fn maybe_hot_swap(
             state
                 .mem_snap
                 .update_from_engine(&new_eng, &state.telemetry);
+            let swap_s = t_swap.elapsed().as_secs_f64();
+            state
+                .file_log
+                .log_swap(&from_name, &to_spec.id, swap_s * 1000.0, true, None);
             eprintln!(
                 "[server-rs] hot-swapped {from_name} -> {} in {:.2}s",
-                to_spec.id,
-                t_swap.elapsed().as_secs_f64()
+                to_spec.id, swap_s
             );
             *eng_opt = Some(new_eng);
             SwapOutcome::Proceed(target_idx)
         }
         Err(e) => {
+            let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
+            state
+                .file_log
+                .log_swap(&from_name, &to_spec.id, swap_ms, false, Some(&e));
             let msg = format!("Failed to hot-swap to {}: {e}", to_spec.id);
             eprintln!("[server-rs] {msg}; restoring {from_name}");
             while waiting.front().and_then(|j| j.target_model_idx) == Some(target_idx) {
@@ -85,6 +92,14 @@ pub(super) fn maybe_hot_swap(
                     SwapOutcome::RetryIdle
                 }
                 Err(e2) => {
+                    let restore_err = format!("restore failed: {e2}");
+                    state.file_log.log_swap(
+                        &to_spec.id,
+                        &from_name,
+                        t_swap.elapsed().as_secs_f64() * 1000.0,
+                        false,
+                        Some(&restore_err),
+                    );
                     eprintln!("[server-rs] FATAL: failed to restore {from_name}: {e2}");
                     SwapOutcome::Fatal
                 }

@@ -256,3 +256,37 @@ fn test_extended_sampling_logprobs_stop_matched_and_cors() {
         .unwrap()
         .contains("anthropic-version"));
 }
+
+#[test]
+fn test_memory_payload_exposes_cumulative_tokens_and_log_file() {
+    use crate::ffi::EngineTelemetry;
+    use crate::scheduler::FileLogger;
+
+    let tel = EngineTelemetry::default();
+    let snap = tel.record_turn_tokens(2048, 1900, 148, 64, 256);
+    assert_eq!(snap.total_turns, 1);
+    assert_eq!(snap.total_tokens, 2304);
+
+    let logger = FileLogger::disabled();
+    assert!(!logger.is_enabled());
+    assert_eq!(logger.path(), None);
+
+    let payload = json!({
+        "total_turns": tel.total_turns.load(Ordering::Relaxed),
+        "total_prompt_tokens": tel.total_prompt_tokens.load(Ordering::Relaxed),
+        "total_cached_tokens": tel.total_cached_tokens.load(Ordering::Relaxed),
+        "total_prefilled_tokens": tel.total_prefilled_tokens.load(Ordering::Relaxed),
+        "total_thinking_tokens": tel.total_thinking_tokens.load(Ordering::Relaxed),
+        "total_completion_tokens": tel.total_completion_tokens.load(Ordering::Relaxed),
+        "total_tokens": tel.total_tokens.load(Ordering::Relaxed),
+        "log_file": logger.path(),
+    });
+    assert_eq!(payload["total_turns"], 1);
+    assert_eq!(payload["total_prompt_tokens"], 2048);
+    assert_eq!(payload["total_cached_tokens"], 1900);
+    assert_eq!(payload["total_prefilled_tokens"], 148);
+    assert_eq!(payload["total_thinking_tokens"], 64);
+    assert_eq!(payload["total_completion_tokens"], 256);
+    assert_eq!(payload["total_tokens"], 2304);
+    assert!(payload["log_file"].is_null());
+}

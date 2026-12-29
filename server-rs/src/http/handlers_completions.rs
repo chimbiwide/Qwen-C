@@ -208,13 +208,15 @@ pub(super) async fn handle_completions(
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
         let sink = SseStreamSink::new_completions(
             tx,
-            req_id,
+            req_id.clone(),
             created,
             model_id,
             include_usage,
             if echo { Some(echo_text) } else { None },
         );
         let job = SchedJob {
+            api_kind: "completions",
+            req_id,
             parsed,
             constraint: None,
             sampling,
@@ -269,6 +271,8 @@ pub(super) async fn handle_completions(
     } else {
         let (done_tx, done_rx) = oneshot::channel::<Result<GenOutcome, String>>();
         let job = SchedJob {
+            api_kind: "completions",
+            req_id: req_id.clone(),
             parsed,
             constraint: None,
             sampling,

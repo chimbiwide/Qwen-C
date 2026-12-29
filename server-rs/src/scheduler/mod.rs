@@ -1,3 +1,4 @@
+mod file_log;
 mod request;
 mod runner_b1;
 mod runner_batch;
@@ -6,6 +7,8 @@ mod turn_log;
 
 #[cfg(test)]
 mod tests;
+
+pub use file_log::{FileLogger, StartupEvent};
 
 use hyper::StatusCode;
 use serde_json::{json, Value};
@@ -17,14 +20,15 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{EngineOpenConfig, ModelSpec};
 use crate::ffi::{
-    EngineTelemetry, MemInfo, QwSampling, QwenEngine, RadixStats, SamplingExt, SlotDetail,
-    QW_MAX_BATCH, STOP_TOKEN_IDS,
+    read_host_rss_bytes, EngineTelemetry, MemInfo, QwSampling, QwenEngine, RadixStats, SamplingExt,
+    SlotDetail, QW_MAX_BATCH, STOP_TOKEN_IDS,
 };
 use crate::grammar::ConstrainedDecoder;
 use crate::http::ParsedChatInput;
 use crate::streaming::{SseStreamSink, TokenLogprobRecord};
 use crate::tokenizer::Qwen4Tokenizer;
 
+use file_log::TurnEvent;
 use request::ActiveReq;
 use runner_b1::{start_single_request, step_single_mode};
 use runner_batch::step_batched_mode;
@@ -137,6 +141,8 @@ pub struct ClearSlotReq {
 }
 
 pub struct SchedJob {
+    pub api_kind: &'static str,
+    pub req_id: String,
     pub parsed: ParsedChatInput,
     pub constraint: Option<ConstrainedDecoder>,
     pub sampling: QwSampling,
@@ -181,6 +187,7 @@ pub struct AppState {
     pub vision_enabled: bool,
     pub loop_guard: bool,
     pub log_turns: bool,
+    pub file_log: FileLogger,
     pub turn_counter: AtomicU64,
     pub rng_counter: AtomicU64,
 }
@@ -250,18 +257,65 @@ fn job_is_cancelled(job: &SchedJob) -> bool {
 
 fn reject_job_early(job: SchedJob, state: &AppState, err_opt: Option<String>) {
     let turn_id = state.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let _cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
+    let cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
     let is_stream = job.stream_sink.is_some();
     let mode = if is_stream { "stream" } else { "sync" };
+    let total_s = job.req_start.elapsed().as_secs_f64();
     let wait_s = job.enqueue_time.elapsed().as_secs_f64();
     let prompt_len = job.parsed.prompt_tokens.len();
     let effort = job.parsed.effective_effort;
+    let n_images = job.parsed.images_meta.len();
+    let model = job
+        .target_model_idx
+        .and_then(|idx| state.models.get(idx))
+        .map(|m| m.id.as_str())
+        .unwrap_or_else(|| state.active_model_id());
+    let vram_used = state.mem_snap.vram_used.load(Ordering::Relaxed);
+    let host_rss = read_host_rss_bytes() as u64;
+    let ctx_pos = state.mem_snap.pos.load(Ordering::Relaxed) as i32;
+    let status = if err_opt.is_some() { "error" } else { "aborted" };
+    state.file_log.log_turn(&TurnEvent {
+        turn: turn_id,
+        req_id: &job.req_id,
+        api: job.api_kind,
+        stream: is_stream,
+        status,
+        model,
+        effort,
+        slot: None,
+        switched_from: None,
+        seq: None,
+        peak_batch: 0,
+        tools: 0,
+        imgs: n_images,
+        prompt_tok: prompt_len,
+        cached_tok: 0,
+        prefill_tok: 0,
+        prefill_s: 0.0,
+        think_tok: 0,
+        budget_hit: false,
+        out_tok: 0,
+        prep_s: job.prep_s,
+        wait_s,
+        ttft_s: None,
+        decode_s: 0.0,
+        total_s,
+        mtp_accepted: 0,
+        mtp_drafted: 0,
+        lookup_accepted: 0,
+        lookup_drafted: 0,
+        ctx_pos,
+        vram_used_bytes: vram_used,
+        host_rss_bytes: host_rss,
+        cum,
+        err: err_opt.as_deref(),
+    });
     match err_opt {
         Some(err) => {
             if state.log_turns {
                 eprintln!(
                     "[server-rs] turn #{turn_id} [{mode}/error] | effort={effort} | prompt={prompt_len} | err={err} | total={}",
-                    fmt_dur(job.req_start.elapsed().as_secs_f64())
+                    fmt_dur(total_s)
                 );
             }
             if let Some(rtx) = job.ready_tx {
@@ -276,7 +330,7 @@ fn reject_job_early(job: SchedJob, state: &AppState, err_opt: Option<String>) {
                 eprintln!(
                     "[server-rs] turn #{turn_id} [{mode}/aborted] | effort={effort} | prompt={prompt_len} | wait={} | disconnected before prefill | total={}",
                     fmt_dur(wait_s),
-                    fmt_dur(job.req_start.elapsed().as_secs_f64())
+                    fmt_dur(total_s)
                 );
             }
             if let Some(rtx) = job.ready_tx {
@@ -323,6 +377,9 @@ fn exec_clear_slot_idle(eng: &mut QwenEngine, state: &AppState, req: ClearSlotRe
             let radix_ok = eng.radix_clear().is_ok();
             eng.sync_slot_telemetry(&state.telemetry);
             state.mem_snap.update_from_engine(eng, &state.telemetry);
+            state
+                .file_log
+                .log_slot_clear("all", cleared, radix_ok, None);
             Ok(json!({
                 "cleared": "all",
                 "slots_cleared": cleared,
@@ -331,11 +388,13 @@ fn exec_clear_slot_idle(eng: &mut QwenEngine, state: &AppState, req: ClearSlotRe
         }
         Some(sid) => {
             let n = eng.slot_count();
+            let target = sid.to_string();
             if sid >= n {
-                Err((
-                    StatusCode::NOT_FOUND,
-                    format!("Slot {sid} out of range (0..{n})"),
-                ))
+                let msg = format!("Slot {sid} out of range (0..{n})");
+                state
+                    .file_log
+                    .log_slot_clear(&target, 0, false, Some(&msg));
+                Err((StatusCode::NOT_FOUND, msg))
             } else {
                 let is_active = sid == eng.slot_active();
                 match eng.slot_clear(sid) {
@@ -345,12 +404,18 @@ fn exec_clear_slot_idle(eng: &mut QwenEngine, state: &AppState, req: ClearSlotRe
                         }
                         eng.sync_slot_telemetry(&state.telemetry);
                         state.mem_snap.update_from_engine(eng, &state.telemetry);
+                        state.file_log.log_slot_clear(&target, 1, false, None);
                         Ok(json!({
                             "cleared": sid,
                             "active_slot": eng.slot_active()
                         }))
                     }
-                    Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+                    Err(e) => {
+                        state
+                            .file_log
+                            .log_slot_clear(&target, 0, false, Some(&e));
+                        Err((StatusCode::INTERNAL_SERVER_ERROR, e))
+                    }
                 }
             }
         }

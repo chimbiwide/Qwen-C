@@ -73,6 +73,8 @@ impl EngineOpenConfig {
     }
 }
 
+pub const DEFAULT_LOG_FILE: &str = "logs/qwen-server.log";
+
 pub struct CliArgs {
     pub weights: String,
     pub tokenizer: String,
@@ -95,6 +97,7 @@ pub struct CliArgs {
     pub allowed_media_dir: Option<String>,
     pub model: String,
     pub log_turns: bool,
+    pub log_file: Option<String>,
     pub bench_tokenizer: bool,
     pub dump_chat_tokens: bool,
 }
@@ -180,10 +183,24 @@ fn default_tokenizer_dir(weights_dir: &str, uncensored: bool) -> String {
 
 const CLI_HELP: &str =
     "qwen-server: Pure-Rust OpenAI-compatible Continuous-Batching HTTP/SSE server statically linked to libqwen.a\n\
-     Defaults: --host 100.68.32.19 --port 8089 --max-context 1048576 --max-batch 4 --max-thinking-tokens 0 --kv-dtype int8 --use-mtp --mtp-draft-steps 2 --mtp-adaptive 0.85 --mtp-shortlist 65536 --prompt-lookup --enable-vision --loop-guard --turn-log\n\
+     Defaults: --host 100.68.32.19 --port 8089 --max-context 1048576 --max-batch 4 --max-thinking-tokens 0 --kv-dtype int8 --use-mtp --mtp-draft-steps 2 --mtp-adaptive 0.85 --mtp-shortlist 65536 --prompt-lookup --enable-vision --loop-guard --turn-log --log-file logs/qwen-server.log\n\
      Flags: --uncensored|--no-uncensored --weights DIR --tokenizer DIR --host IP --port N --max-context N --max-batch 1..4 --max-thinking-tokens N --slot-ram-mib N \
      --kv-dtype int8|bf16 --use-mtp|--no-mtp --mtp-draft-steps 1|2|3 --mtp-adaptive F --mtp-shortlist N \
-     --prompt-lookup|--no-prompt-lookup --enable-vision|--no-vision --loop-guard|--no-loop-guard --allowed-media-dir DIR --model NAME --turn-log|--no-turn-log|--quiet [--bench-tokenizer] [--dump-chat-tokens]";
+     --prompt-lookup|--no-prompt-lookup --enable-vision|--no-vision --loop-guard|--no-loop-guard --allowed-media-dir DIR --model NAME --turn-log|--no-turn-log|--quiet --log-file PATH|--no-log-file [--bench-tokenizer] [--dump-chat-tokens]";
+
+fn parse_env_log_file(raw: Option<&str>) -> Option<String> {
+    match raw {
+        None => Some(DEFAULT_LOG_FILE.to_string()),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
 
 pub fn parse_cli() -> Result<CliArgs, String> {
     let weights_default = default_repo_weights();
@@ -216,6 +233,7 @@ pub fn parse_cli() -> Result<CliArgs, String> {
         .and_then(|s| s.parse::<i32>().ok())
         .map(|v| v != 0)
         .unwrap_or(false);
+    let env_log_file = parse_env_log_file(env::var("QWEN_LOG_FILE").ok().as_deref());
 
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -231,6 +249,7 @@ pub fn parse_cli() -> Result<CliArgs, String> {
         env_max_batch,
         env_think_cap,
         env_uncensored,
+        env_log_file,
     )
 }
 
@@ -244,6 +263,7 @@ fn parse_cli_from(
     env_max_batch: usize,
     env_think_cap: usize,
     env_uncensored: bool,
+    env_log_file: Option<String>,
 ) -> Result<CliArgs, String> {
     let mut weights_explicit = false;
     let mut tokenizer_explicit = false;
@@ -270,6 +290,7 @@ fn parse_cli_from(
         allowed_media_dir: None,
         model: "qwen4-35b-a3b".to_string(),
         log_turns: true,
+        log_file: env_log_file,
         bench_tokenizer: false,
         dump_chat_tokens: false,
     };
@@ -359,6 +380,16 @@ fn parse_cli_from(
             }
             "--turn-log" => cfg.log_turns = true,
             "--no-turn-log" | "--quiet" => cfg.log_turns = false,
+            "--log-file" => {
+                let val = next_val(&mut i, "--log-file")?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("none") {
+                    cfg.log_file = None;
+                } else {
+                    cfg.log_file = Some(trimmed.to_string());
+                }
+            }
+            "--no-log-file" => cfg.log_file = None,
             "--bench-tokenizer" => cfg.bench_tokenizer = true,
             "--dump-chat-tokens" => cfg.dump_chat_tokens = true,
             other => return Err(format!("unknown argument: {other}")),
@@ -466,9 +497,13 @@ pub fn format_startup_banner(
         "loop_guard=off"
     };
     let log_str = if cfg.log_turns { "log=on" } else { "log=off" };
+    let log_file_str = match cfg.log_file.as_deref() {
+        Some(p) => format!("log_file={p}"),
+        None => "log_file=off".to_string(),
+    };
     let catalog_names: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
     format!(
-        "[server-rs] loaded in {:.2}s (tok {:.1}ms) | model={} (catalog=[{}]) | max_context={} | max_batch={} | kv={} | {} | {} | {} | {} | VRAM {:.2}/{:.2} GiB | VmRSS {:.2} GiB | listening on http://{}",
+        "[server-rs] loaded in {:.2}s (tok {:.1}ms) | model={} (catalog=[{}]) | max_context={} | max_batch={} | kv={} | {} | {} | {} | {} | {} | VRAM {:.2}/{:.2} GiB | VmRSS {:.2} GiB | listening on http://{}",
         total_s,
         tok_ms,
         cfg.model,
@@ -480,6 +515,7 @@ pub fn format_startup_banner(
         vis_str,
         lg_str,
         log_str,
+        log_file_str,
         mi.vram_used_bytes as f64 / 1073741824.0,
         mi.vram_total_bytes as f64 / 1073741824.0,
         mi.host_rss_bytes as f64 / 1073741824.0,
@@ -524,7 +560,18 @@ mod tests {
     fn test_cli_uncensored_flag_defaults_and_overrides() {
         let parse = |args: &[&str], env_unc: bool| -> CliArgs {
             let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-            parse_cli_from(&owned, "/repo/weights", 2, 0.85, true, 4, 0, env_unc).unwrap()
+            parse_cli_from(
+                &owned,
+                "/repo/weights",
+                2,
+                0.85,
+                true,
+                4,
+                0,
+                env_unc,
+                Some(DEFAULT_LOG_FILE.to_string()),
+            )
+            .unwrap()
         };
 
         let base = parse(&[], false);
@@ -554,5 +601,72 @@ mod tests {
         assert!(!env_overridden.uncensored);
         assert_eq!(env_overridden.weights, "/repo/weights");
         assert_eq!(env_overridden.model, "qwen4-35b-a3b");
+    }
+
+    #[test]
+    fn test_cli_log_file_defaults_env_and_overrides() {
+        let parse = |args: &[&str], env_val: Option<&str>| -> Result<CliArgs, String> {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            parse_cli_from(
+                &owned,
+                "/repo/weights",
+                2,
+                0.85,
+                true,
+                4,
+                0,
+                false,
+                parse_env_log_file(env_val),
+            )
+        };
+
+        // Default when env unset.
+        let def = parse(&[], None).unwrap();
+        assert_eq!(def.log_file.as_deref(), Some("logs/qwen-server.log"));
+        assert!(def.log_turns);
+
+        // --quiet disables stderr turn log while keeping local log_file enabled.
+        let quiet = parse(&["--quiet"], None).unwrap();
+        assert!(!quiet.log_turns);
+        assert_eq!(quiet.log_file.as_deref(), Some("logs/qwen-server.log"));
+
+        // --no-log-file disables local log_file while keeping stderr turn log enabled.
+        let nlf = parse(&["--no-log-file"], None).unwrap();
+        assert!(nlf.log_turns);
+        assert_eq!(nlf.log_file, None);
+
+        // --log-file overrides path.
+        let custom = parse(&["--log-file", "/tmp/my-qwen.log"], None).unwrap();
+        assert_eq!(custom.log_file.as_deref(), Some("/tmp/my-qwen.log"));
+
+        // Env overrides: disabled values ("", "0", "none", "NONE") and custom path.
+        assert_eq!(parse(&[], Some("")).unwrap().log_file, None);
+        assert_eq!(parse(&[], Some("0")).unwrap().log_file, None);
+        assert_eq!(parse(&[], Some("none")).unwrap().log_file, None);
+        assert_eq!(parse(&[], Some("NONE")).unwrap().log_file, None);
+        assert_eq!(
+            parse(&[], Some("/var/log/qwen.log"))
+                .unwrap()
+                .log_file
+                .as_deref(),
+            Some("/var/log/qwen.log")
+        );
+
+        // CLI flags override env.
+        assert_eq!(
+            parse(&["--log-file", "/tmp/override.log"], Some("none"))
+                .unwrap()
+                .log_file
+                .as_deref(),
+            Some("/tmp/override.log")
+        );
+        assert_eq!(
+            parse(&["--no-log-file"], Some("/var/log/qwen.log"))
+                .unwrap()
+                .log_file,
+            None
+        );
+        assert_eq!(parse(&["--log-file", "none"], None).unwrap().log_file, None);
+        assert!(parse(&["--log-file"], None).is_err());
     }
 }

@@ -1,5 +1,19 @@
 use std::fmt::Write as _;
 
+use super::file_log::TurnEvent;
+use super::request::ActiveReq;
+use super::{AppState, CumulativeTokens};
+
+pub(super) fn compute_cache_pct(prompt_len: usize, cached_tokens: usize) -> usize {
+    if prompt_len == 0 {
+        0
+    } else if cached_tokens >= prompt_len {
+        100
+    } else {
+        ((cached_tokens * 100) / prompt_len).min(99)
+    }
+}
+
 pub(super) fn fmt_dur(secs: f64) -> String {
     let ms = secs * 1000.0;
     if ms < 10.0 {
@@ -69,13 +83,7 @@ pub(super) fn format_turn_log(t: &TurnLog<'_>) -> String {
         let _ = write!(out, " | batch={}", t.peak_batch);
     }
 
-    let cache_pct = if t.prompt_len == 0 {
-        0
-    } else if t.cached_tokens >= t.prompt_len {
-        100
-    } else {
-        ((t.cached_tokens * 100) / t.prompt_len).min(99)
-    };
+    let cache_pct = compute_cache_pct(t.prompt_len, t.cached_tokens);
     let _ = write!(out, " | prompt={} (", t.prompt_len);
     if t.n_slots > 1 {
         if let Some(prev) = t.switched_from {
@@ -166,4 +174,150 @@ pub(super) fn format_turn_log(t: &TurnLog<'_>) -> String {
 
 pub(super) fn emit_turn_log(t: &TurnLog<'_>) {
     eprintln!("{}", format_turn_log(t));
+}
+
+/// Builds a `TurnEvent` from `ActiveReq` plus finalized runtime metrics and emits both
+/// the local file log record and optional `stderr` turn summary.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_req_turn(
+    req: &ActiveReq,
+    state: &AppState,
+    n_slots: usize,
+    model: &str,
+    status: &str,
+    err: Option<&str>,
+    cancelled_in_prefill: bool,
+    cached_tok: usize,
+    prefill_tok: usize,
+    ttft_s: Option<f64>,
+    decode_s: f64,
+    total_s: f64,
+    mtp: (u64, u64),
+    lookup: (u64, u64),
+    ctx_pos: i32,
+    vram_used_bytes: u64,
+    host_rss_bytes: u64,
+    cum: CumulativeTokens,
+) {
+    emit_turn_all(
+        state,
+        n_slots,
+        &TurnEvent {
+            turn: req.turn_id,
+            req_id: &req.req_id,
+            api: req.api_kind,
+            stream: req.is_stream,
+            status,
+            model,
+            effort: req.effort,
+            slot: Some(req.slot_id),
+            switched_from: req.switched_from,
+            seq: Some(req.seq_id),
+            peak_batch: req.peak_batch,
+            tools: req.tool_call_count,
+            imgs: req.n_images,
+            prompt_tok: req.prompt_tokens.len(),
+            cached_tok,
+            prefill_tok,
+            prefill_s: req.prefill_s,
+            think_tok: req.reason_tokens,
+            budget_hit: req.budget_hit,
+            out_tok: req.completion_tokens,
+            prep_s: req.prep_s,
+            wait_s: req.wait_s,
+            ttft_s,
+            decode_s,
+            total_s,
+            mtp_accepted: mtp.0,
+            mtp_drafted: mtp.1,
+            lookup_accepted: lookup.0,
+            lookup_drafted: lookup.1,
+            ctx_pos,
+            vram_used_bytes,
+            host_rss_bytes,
+            cum,
+            err,
+        },
+        cancelled_in_prefill,
+    );
+}
+
+/// Emits the structured `event=turn` record to the local file logger (when enabled, regardless
+/// of `--no-turn-log` / `--quiet`) AND prints the human-readable `stderr` turn summary when
+/// `state.log_turns` is enabled.
+pub(super) fn emit_turn_all(
+    state: &AppState,
+    n_slots: usize,
+    ev: &TurnEvent<'_>,
+    cancelled_in_prefill: bool,
+) {
+    state.file_log.log_turn(ev);
+
+    if let Some(err) = ev.err {
+        if state.log_turns {
+            let mode = if ev.stream { "stream" } else { "sync" };
+            eprintln!(
+                "[server-rs] turn #{} [{mode}/error] | effort={} | prompt={} | gen={} tok | err={err} | total={}",
+                ev.turn,
+                ev.effort,
+                ev.prompt_tok,
+                ev.out_tok,
+                fmt_dur(ev.total_s)
+            );
+        } else if ev.stream {
+            eprintln!("[server-rs] stream error: {err}");
+        }
+        return;
+    }
+
+    if cancelled_in_prefill {
+        if state.log_turns {
+            let mode = if ev.stream { "stream" } else { "sync" };
+            eprintln!(
+                "[server-rs] turn #{} [{mode}/aborted] | effort={} | prompt={} | wait={} | cancelled mid-prefill | total={}",
+                ev.turn,
+                ev.effort,
+                ev.prompt_tok,
+                fmt_dur(ev.wait_s),
+                fmt_dur(ev.total_s)
+            );
+        }
+        return;
+    }
+
+    if state.log_turns {
+        emit_turn_log(&TurnLog {
+            turn: ev.turn,
+            stream: ev.stream,
+            status: ev.status,
+            tool_calls: ev.tools,
+            effort: ev.effort,
+            peak_batch: ev.peak_batch,
+            n_slots,
+            slot_id: ev.slot.unwrap_or(0),
+            switched_from: ev.switched_from,
+            prompt_len: ev.prompt_tok,
+            cached_tokens: ev.cached_tok,
+            prefilled_tokens: ev.prefill_tok,
+            prefill_s: ev.prefill_s,
+            n_images: ev.imgs,
+            prep_s: ev.prep_s,
+            wait_s: ev.wait_s,
+            ttft_s: ev.ttft_s,
+            completion_tokens: ev.out_tok,
+            reason_tokens: ev.think_tok,
+            budget_hit: ev.budget_hit,
+            decode_s: ev.decode_s,
+            use_mtp: state.use_mtp,
+            mtp_drafted: ev.mtp_drafted,
+            mtp_accepted: ev.mtp_accepted,
+            lookup_drafted: ev.lookup_drafted,
+            lookup_accepted: ev.lookup_accepted,
+            pos: ev.ctx_pos,
+            max_context: state.max_context,
+            vram_used_bytes: ev.vram_used_bytes,
+            host_rss_bytes: ev.host_rss_bytes,
+            total_s: ev.total_s,
+        });
+    }
 }

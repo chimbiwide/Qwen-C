@@ -26,16 +26,18 @@ use crate::config::{
     discover_model_catalog, format_startup_banner, parse_cli, run_tokenizer_cli_tool,
     EngineOpenConfig,
 };
-use crate::ffi::{EngineTelemetry, QW_MAX_BATCH};
+use crate::ffi::{EngineTelemetry, QW_KV_INT8, QW_MAX_BATCH};
 use crate::http::handle_request;
-use crate::scheduler::{scheduler_loop, AppState, LiveMemSnapshot, SchedMsg};
+use crate::scheduler::{
+    scheduler_loop, AppState, FileLogger, LiveMemSnapshot, SchedMsg, StartupEvent,
+};
 use crate::tokenizer::Qwen4Tokenizer;
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 
 #[tokio::main]
 async fn main() {
-    let cfg = parse_cli().unwrap_or_else(|e| {
+    let mut cfg = parse_cli().unwrap_or_else(|e| {
         eprintln!("[server-rs] argument error: {e}");
         std::process::exit(2);
     });
@@ -100,6 +102,37 @@ async fn main() {
 
     let model_catalog = discover_model_catalog(&cfg);
     let total_s = t0.elapsed().as_secs_f64();
+
+    let file_log = FileLogger::open(cfg.log_file.as_deref());
+    if !file_log.is_enabled() {
+        cfg.log_file = None;
+    }
+    let (_, slot_budget_bytes) = eng.slot_ram_info();
+    let catalog_ids: Vec<&str> = model_catalog.iter().map(|m| m.id.as_str()).collect();
+    file_log.log_startup(&StartupEvent {
+        pid: std::process::id(),
+        model: &cfg.model,
+        catalog: &catalog_ids,
+        host: &cfg.host,
+        port: cfg.port,
+        max_context: cfg.max_context,
+        max_batch: eff_max_batch,
+        slots: eng.slot_count(),
+        slot_ram_mib: slot_budget_bytes / (1024 * 1024),
+        kv_dtype: if engine_cfg.kv_code == QW_KV_INT8 {
+            "int8"
+        } else {
+            "bf16"
+        },
+        use_mtp: cfg.use_mtp,
+        mtp_draft_steps: cfg.mtp_draft_steps,
+        vision_enabled: cfg.enable_vision,
+        vram_used_mib: mi.vram_used_bytes / (1024 * 1024),
+        vram_total_mib: mi.vram_total_bytes / (1024 * 1024),
+        rss_mib: mi.host_rss_bytes / (1024 * 1024),
+        load_ms: total_s * 1000.0,
+    });
+
     eprintln!(
         "{}",
         format_startup_banner(
@@ -126,6 +159,7 @@ async fn main() {
         vision_enabled: cfg.enable_vision,
         loop_guard: cfg.loop_guard,
         log_turns: cfg.log_turns,
+        file_log,
         turn_counter: AtomicU64::new(0),
         rng_counter: AtomicU64::new(1),
     });
@@ -188,6 +222,9 @@ async fn main() {
     drop(listener);
     conn_tasks.abort_all();
     let _ = state.sched_tx.send(SchedMsg::Shutdown);
-    drop(state);
     let _ = sched_handle.join();
+    let final_cum = state.telemetry.cumulative_tokens();
+    state.file_log.log_shutdown(&final_cum);
+    state.file_log.shutdown();
+    drop(state);
 }

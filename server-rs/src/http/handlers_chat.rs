@@ -31,6 +31,16 @@ enum ChatApiKind {
     OpenAiResponses,
 }
 
+impl ChatApiKind {
+    const fn as_log_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "chat",
+            Self::AnthropicMessages => "messages",
+            Self::OpenAiResponses => "responses",
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_chat_like_request(
     body: Value,
@@ -198,12 +208,16 @@ async fn run_chat_like_request(
             ChatApiKind::OpenAiChat => {
                 SseStreamSink::new(tx, &req_id, created, &model_id, include_usage)
             }
-            ChatApiKind::AnthropicMessages => SseStreamSink::new_anthropic(tx, req_id, model_id),
+            ChatApiKind::AnthropicMessages => {
+                SseStreamSink::new_anthropic(tx, req_id.clone(), model_id)
+            }
             ChatApiKind::OpenAiResponses => {
-                SseStreamSink::new_responses(tx, req_id, created, model_id)
+                SseStreamSink::new_responses(tx, req_id.clone(), created, model_id)
             }
         };
         let job = SchedJob {
+            api_kind: kind.as_log_str(),
+            req_id,
             parsed,
             constraint,
             sampling,
@@ -259,6 +273,8 @@ async fn run_chat_like_request(
         let prompt_len = parsed.prompt_tokens.len();
         let (done_tx, done_rx) = oneshot::channel::<Result<GenOutcome, String>>();
         let job = SchedJob {
+            api_kind: kind.as_log_str(),
+            req_id: req_id.clone(),
             parsed,
             constraint,
             sampling,

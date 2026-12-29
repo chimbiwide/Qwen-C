@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-use super::turn_log::{emit_turn_log, fmt_dur, TurnLog};
+use super::turn_log::emit_req_turn;
 use super::{is_stop_tok, AppState, GenOutcome, RecordedToolCall, SchedJob};
 use crate::ffi::{
     read_host_rss_bytes, CachedImageSpan, MemInfo, QwSampling, QwSpecStats, QwTokenLogprobs,
@@ -41,6 +41,8 @@ pub(super) enum ReqPhase {
 
 pub(super) struct ActiveReq {
     pub turn_id: u64,
+    pub api_kind: &'static str,
+    pub req_id: String,
     pub is_stream: bool,
     pub need_acc: bool,
     pub effort: &'static str,
@@ -125,6 +127,8 @@ impl ActiveReq {
         let n_images = job.parsed.images_meta.len();
         Self {
             turn_id,
+            api_kind: job.api_kind,
+            req_id: job.req_id,
             is_stream,
             need_acc,
             effort: job.parsed.effective_effort,
@@ -611,12 +615,56 @@ impl ActiveReq {
             );
         }
 
+        let total_s = self.req_start.elapsed().as_secs_f64();
+        let ttft_s = self
+            .t_first_tok
+            .map(|t| t.duration_since(self.req_start).as_secs_f64());
+        let decode_s = self
+            .t_first_tok
+            .map(|t| t_decode_end.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        let (pos, vram_used, host_rss) = match mem_info {
+            Some(m) => (
+                if self.peak_batch > 1 { seq_pos } else { m.pos },
+                m.vram_used_bytes as u64,
+                m.host_rss_bytes as u64,
+            ),
+            None => (
+                seq_pos,
+                state.mem_snap.vram_used.load(Ordering::Relaxed),
+                read_host_rss_bytes() as u64,
+            ),
+        };
+        let mtp = (
+            spec_after
+                .mtp_accepted
+                .saturating_sub(self.spec_before.mtp_accepted),
+            spec_after
+                .mtp_drafted
+                .saturating_sub(self.spec_before.mtp_drafted),
+        );
+        let lookup = (
+            spec_after
+                .lookup_accepted
+                .saturating_sub(self.spec_before.lookup_accepted),
+            spec_after
+                .lookup_drafted
+                .saturating_sub(self.spec_before.lookup_drafted),
+        );
+        let model = state.active_model_id();
+
         if let Some(err) = self.error.take() {
-            let _cum = if self.t_first_tok.is_some() || self.completion_tokens > 0 {
+            let post_prefill = self.t_first_tok.is_some() || self.completion_tokens > 0;
+            let (cached, prefill) = if post_prefill {
+                (self.cached_tokens, self.prefilled_tokens)
+            } else {
+                (0, 0)
+            };
+            let cum = if post_prefill {
                 state.telemetry.record_turn_tokens(
                     self.prompt_tokens.len() as u64,
-                    self.cached_tokens as u64,
-                    self.prefilled_tokens as u64,
+                    cached as u64,
+                    prefill as u64,
                     self.reason_tokens as u64,
                     self.completion_tokens as u64,
                 )
@@ -629,41 +677,25 @@ impl ActiveReq {
             if let Some(dtx) = self.done_tx.take() {
                 let _ = dtx.send(Err(err.clone()));
             }
-            if state.log_turns {
-                let mode = if self.is_stream { "stream" } else { "sync" };
-                eprintln!(
-                    "[server-rs] turn #{} [{mode}/error] | effort={} | prompt={} | gen={} tok | err={err} | total={}",
-                    self.turn_id,
-                    self.effort,
-                    self.prompt_tokens.len(),
-                    self.completion_tokens,
-                    fmt_dur(self.req_start.elapsed().as_secs_f64())
-                );
-            } else if self.is_stream {
-                eprintln!("[server-rs] stream error: {err}");
-            }
+            emit_req_turn(
+                &self, state, n_slots, model, "error", Some(&err), false, cached, prefill, ttft_s,
+                decode_s, total_s, mtp, lookup, pos, vram_used, host_rss, cum,
+            );
             return;
         }
 
         if self.cancelled_in_prefill {
-            let _cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
+            let cum = state.telemetry.record_turn_tokens(0, 0, 0, 0, 0);
             if let Some(rtx) = self.ready_tx.take() {
                 let _ = rtx.send(Err("client disconnected".to_string()));
             }
             if let Some(dtx) = self.done_tx.take() {
                 let _ = dtx.send(Err("client disconnected".to_string()));
             }
-            if state.log_turns {
-                let mode = if self.is_stream { "stream" } else { "sync" };
-                eprintln!(
-                    "[server-rs] turn #{} [{mode}/aborted] | effort={} | prompt={} | wait={} | cancelled mid-prefill | total={}",
-                    self.turn_id,
-                    self.effort,
-                    self.prompt_tokens.len(),
-                    fmt_dur(self.wait_s),
-                    fmt_dur(self.req_start.elapsed().as_secs_f64())
-                );
-            }
+            emit_req_turn(
+                &self, state, n_slots, model, "aborted", None, true, 0, 0, None, 0.0, total_s,
+                (0, 0), (0, 0), pos, vram_used, host_rss, cum,
+            );
             return;
         }
 
@@ -722,7 +754,7 @@ impl ActiveReq {
 
         // Record cumulative token accounting BEFORE delivering final SSE / sync response so an
         // immediate GET /v1/memory observes the completed turn's totals.
-        let _cum = state.telemetry.record_turn_tokens(
+        let cum = state.telemetry.record_turn_tokens(
             self.prompt_tokens.len() as u64,
             self.cached_tokens as u64,
             self.prefilled_tokens as u64,
@@ -747,92 +779,29 @@ impl ActiveReq {
             );
         }
 
-        let n_tool_calls = self.tool_call_count;
         if let Some(dtx) = self.done_tx.take() {
             let _ = dtx.send(Ok(GenOutcome {
-                reasoning: self.reason_acc,
-                content: self.content_acc,
-                tool_calls: self.tool_calls,
+                reasoning: std::mem::take(&mut self.reason_acc),
+                content: std::mem::take(&mut self.content_acc),
+                tool_calls: std::mem::take(&mut self.tool_calls),
                 completion_tokens: self.completion_tokens,
                 reason_tokens: self.reason_tokens,
                 finish_reason: self.finish_reason,
-                stop_sequence: self.stop_filter.matched,
+                stop_sequence: self.stop_filter.matched.take(),
                 cached_tokens: self.cached_tokens,
-                logprobs: self.logprobs_acc,
+                logprobs: std::mem::take(&mut self.logprobs_acc),
             }));
         }
 
-        if state.log_turns {
-            let total_s = self.req_start.elapsed().as_secs_f64();
-            let ttft_s = self
-                .t_first_tok
-                .map(|t| t.duration_since(self.req_start).as_secs_f64());
-            let decode_s = self
-                .t_first_tok
-                .map(|t| t_decode_end.duration_since(t).as_secs_f64())
-                .unwrap_or(0.0);
-            let status = if self.disconnected {
-                "aborted"
-            } else {
-                self.finish_reason
-            };
-            let (pos, vram_used, host_rss) = match mem_info {
-                Some(m) => (
-                    if self.peak_batch > 1 { seq_pos } else { m.pos },
-                    m.vram_used_bytes as u64,
-                    m.host_rss_bytes as u64,
-                ),
-                None => (
-                    seq_pos,
-                    state.mem_snap.vram_used.load(Ordering::Relaxed),
-                    read_host_rss_bytes() as u64,
-                ),
-            };
-            let turn_mtp_drafted = spec_after
-                .mtp_drafted
-                .saturating_sub(self.spec_before.mtp_drafted);
-            let turn_mtp_accepted = spec_after
-                .mtp_accepted
-                .saturating_sub(self.spec_before.mtp_accepted);
-            let turn_lookup_drafted = spec_after
-                .lookup_drafted
-                .saturating_sub(self.spec_before.lookup_drafted);
-            let turn_lookup_accepted = spec_after
-                .lookup_accepted
-                .saturating_sub(self.spec_before.lookup_accepted);
-            emit_turn_log(&TurnLog {
-                turn: self.turn_id,
-                stream: self.is_stream,
-                status,
-                tool_calls: n_tool_calls,
-                effort: self.effort,
-                peak_batch: self.peak_batch,
-                n_slots,
-                slot_id: self.slot_id,
-                switched_from: self.switched_from,
-                prompt_len: self.prompt_tokens.len(),
-                cached_tokens: self.cached_tokens,
-                prefilled_tokens: self.prefilled_tokens,
-                prefill_s: self.prefill_s,
-                n_images: self.n_images,
-                prep_s: self.prep_s,
-                wait_s: self.wait_s,
-                ttft_s,
-                completion_tokens: self.completion_tokens,
-                reason_tokens: self.reason_tokens,
-                budget_hit: self.budget_hit,
-                decode_s,
-                use_mtp: state.use_mtp,
-                mtp_drafted: turn_mtp_drafted,
-                mtp_accepted: turn_mtp_accepted,
-                lookup_drafted: turn_lookup_drafted,
-                lookup_accepted: turn_lookup_accepted,
-                pos,
-                max_context: state.max_context,
-                vram_used_bytes: vram_used,
-                host_rss_bytes: host_rss,
-                total_s,
-            });
-        }
+        let status = if self.disconnected {
+            "aborted"
+        } else {
+            self.finish_reason
+        };
+        emit_req_turn(
+            &self, state, n_slots, model, status, None, false, self.cached_tokens,
+            self.prefilled_tokens, ttft_s, decode_s, total_s, mtp, lookup, pos, vram_used,
+            host_rss, cum,
+        );
     }
 }

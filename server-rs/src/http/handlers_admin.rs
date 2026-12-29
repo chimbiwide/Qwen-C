@@ -62,6 +62,13 @@ pub(super) async fn handle_memory(state: Arc<AppState>) -> Response<BoxBody> {
                 "active_model".to_string(),
                 Value::String(st_mem.active_model_id().to_string()),
             );
+            m.insert(
+                "log_file".to_string(),
+                match st_mem.file_log.path() {
+                    Some(p) => Value::String(p.to_string()),
+                    None => Value::Null,
+                },
+            );
         }
         val
     })
