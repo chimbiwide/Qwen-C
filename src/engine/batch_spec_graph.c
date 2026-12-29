@@ -130,10 +130,12 @@ int qw_eng_capture_batch_mtp_draft_graph(qw_engine *e, int B_d) {
             e->kv_i8.idx_hist_batch, e->kv_i8.idx_meta,
             e->kv_i8.idx_eq_blk, e->kv_i8.idx_eq_key,
             s->topk_idx, B_d, st) != cudaSuccess ||
-        qw_qsa_attn_step_i8_batch_fast(
+        qw_qsa_attn_step_i8_batch_tiered(
             s->q, s->gate,
             e->kv_i8.vram_kv[mq], e->kv_i8.host_kv_dev[mq], e->kv_i8.vram_slot[mq],
-            s->topk_idx, s->qsa_m_part, s->qsa_l_part, s->qsa_o_part,
+            s->topk_idx,
+            e->kv_i8.cold_seen, e->kv_i8.cold_map, e->kv_i8.cold_list, e->kv_i8.cold_cnt, e->kv_i8.cold_stage,
+            s->qsa_m_part, s->qsa_l_part, s->qsa_o_part,
             s->attn_gated, B_d, st) != cudaSuccess ||
         qw_batch_gemv_i8(
             mlw->qsa.o_proj_i8.q, mlw->qsa.o_proj_i8.scale, s->attn_gated,
@@ -278,10 +280,12 @@ static int enqueue_batch_spec_layer_fast(
                 e->kv_i8.idx_hist_batch, e->kv_i8.idx_meta,
                 e->kv_i8.idx_eq_blk, e->kv_i8.idx_eq_key,
                 s->topk_idx, M, st) != cudaSuccess ||
-            qw_qsa_attn_step_i8_batch_fast(
+            qw_qsa_attn_step_i8_batch_tiered(
                 s->q, s->gate,
                 e->kv_i8.vram_kv[qsa_i], e->kv_i8.host_kv_dev[qsa_i], e->kv_i8.vram_slot[qsa_i],
-                s->topk_idx, s->qsa_m_part, s->qsa_l_part, s->qsa_o_part,
+                s->topk_idx,
+                e->kv_i8.cold_seen, e->kv_i8.cold_map, e->kv_i8.cold_list, e->kv_i8.cold_cnt, e->kv_i8.cold_stage,
+                s->qsa_m_part, s->qsa_l_part, s->qsa_o_part,
                 s->attn_gated, M, st) != cudaSuccess ||
             qw_gemv_i8_batch_fast(
                 lw->qsa.o_proj_i8.q, lw->qsa.o_proj_i8.scale, s->attn_gated,

@@ -553,6 +553,16 @@ int qw_batch_load_radix_prefix(qw_engine *e, int seq_id, const int32_t *tokens, 
         }
     }
 
+    /* 3b. Re-warm cold shared prefix blocks into free or idle-radix hot VRAM slots (fixes cold-poisoning). */
+    if (e->kv_i8.has_host_tier && n_blks_total > 0) {
+        int32_t pinned[QW_MAX_BATCH * 4];
+        int n_pinned = qw_eng_batch_collect_pinned_blks(e, seq_id, pinned, QW_MAX_BATCH * 4);
+        if (qw_kv_paged_warm_shared_blocks(&e->kv_i8, seq_id, n_blks_total, pinned, n_pinned, e->stream) != 0) {
+            qw_kv_paged_free_seq_blocks(&e->kv_i8, seq_id, n_blks_total);
+            return -1;
+        }
+    }
+
     /* 4. Compute logits if exact 100% hit (match_pos == n) and final_hidden is present. */
     sq->logits_valid = 0;
     sq->live_logits = sq->logits;
