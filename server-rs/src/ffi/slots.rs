@@ -52,7 +52,7 @@ pub(crate) fn should_use_b1_radix_prefix(
 ) -> bool {
     is_text_only
         && batch_supported
-        && radix_avail >= best_slot_lcp.saturating_add(B1_RADIX_MIN_ADVANTAGE)
+        && radix_avail.saturating_sub(best_slot_lcp) >= B1_RADIX_MIN_ADVANTAGE
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -10,6 +10,14 @@ use decode::{
     adaptive_prefill_chunk_size, poll_solo_promotion_hysteresis, reset_solo_hysteresis,
     run_batch_decode_step, should_skip_slot_save_on_retire,
 };
+#[cfg(test)]
+pub(super) use decode::{
+    adaptive_prefill_chunk_size as batch_adaptive_prefill_chunk_size,
+    compute_batch_spec_max_new, drive_batch_spec_tokens,
+    should_skip_slot_save_on_retire as batch_should_skip_slot_save_on_retire,
+    update_solo_promotion_hysteresis, SoloHysteresis, B1_PROMOTE_MIN_ELAPSED_MS,
+    B1_PROMOTE_MIN_REM_TOKENS, B1_PROMOTE_MIN_STEPS,
+};
 
 use super::request::{ActiveReq, ReqPhase};
 use super::{
